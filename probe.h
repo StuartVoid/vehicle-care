@@ -4,8 +4,8 @@
 // records kept per vehicle, so dents are in those. A shot of them is taken before and after a crash, and what
 // changed is written down.
 //
-// Registered vehicles: where the phone's delivery app keeps them is not known either. With the app out, memory is
-// searched once for the model keys of the cars driven; the list the app keeps shows up as keys at even distances.
+// Registered vehicles: where the game keeps the delivery app's list in memory is not known either. Memory is searched
+// for the byte patterns listed in mods\vehicle-care-find.txt, taken from a save.
 //
 // Addresses and layouts are of Xbox Series build 1.0.2.1.
 #pragma once
@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -133,43 +132,83 @@ inline void report(const std::string& path, const Shot& before, const Shot& afte
     std::fclose(f);
 }
 
-// Every place in memory holding one of the keys. Runs on its own thread: it takes seconds.
-inline void search(std::string path, std::set<uint64_t> keys) {
-    std::thread([path = std::move(path), keys = std::move(keys)] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-        std::vector<uint8_t> chunk(1 << 20);
-        std::vector<std::pair<uint64_t, uint64_t>> hits;  // address, key
-        MEMORY_BASIC_INFORMATION info{};
-        for (const uint8_t* at = nullptr; hits.size() < 3000 && VirtualQuery(at, &info, sizeof info) == sizeof info;) {
-            const uint8_t* start = static_cast<const uint8_t*>(info.BaseAddress);
-            at = start + info.RegionSize;
-            const DWORD how = info.Protect;
-            // Plain readable data only; write-combined memory (the GPU's) is far too slow to read.
-            if (info.State != MEM_COMMIT || (how & (PAGE_GUARD | PAGE_WRITECOMBINE | PAGE_NOCACHE)) ||
-                !(how & (PAGE_READWRITE | PAGE_WRITECOPY))) {
-                continue;
-            }
-            for (size_t done = 0; done < info.RegionSize && hits.size() < 3000; done += chunk.size()) {
-                const size_t n = info.RegionSize - done < chunk.size() ? info.RegionSize - done : chunk.size();
-                if (start + done == chunk.data() || !copy(start + done, chunk.data(), n)) continue;
-                for (size_t o = 0; o + 8 <= n; o += 8) {
-                    uint64_t value;
-                    std::memcpy(&value, &chunk[o], 8);
-                    if (keys.count(value)) hits.push_back({reinterpret_cast<uint64_t>(start + done + o), value});
+struct Pattern {
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+
+// Lines of "name hexbytes"; four bytes at least.
+inline std::vector<Pattern> read_patterns(const std::string& path) {
+    std::vector<Pattern> out;
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "r") != 0 || !f) return out;
+    char name[64], hex[256];
+    while (fscanf_s(f, "%63s %255s", name, static_cast<unsigned>(sizeof name), hex, static_cast<unsigned>(sizeof hex)) == 2) {
+        Pattern p{name, {}};
+        unsigned byte;
+        for (size_t i = 0; hex[i] && hex[i + 1] && sscanf_s(hex + i, "%2x", &byte) == 1; i += 2) {
+            p.bytes.push_back(static_cast<uint8_t>(byte));
+        }
+        if (p.bytes.size() >= 4) out.push_back(std::move(p));
+    }
+    std::fclose(f);
+    return out;
+}
+
+// Every place in memory holding one of the patterns, at most 40 of each, with what is around it.
+inline void scan(const std::string& path, const std::vector<Pattern>& patterns) {
+    std::vector<std::vector<size_t>> by_start(1 << 16);  // by a pattern's first two bytes
+    for (size_t i = 0; i < patterns.size(); ++i) {
+        by_start[patterns[i].bytes[0] | patterns[i].bytes[1] << 8].push_back(i);
+    }
+    std::vector<uint8_t> chunk(1 << 20);
+    std::vector<int> found(patterns.size(), 0);
+    std::vector<std::pair<uint64_t, size_t>> hits;  // address, pattern
+    MEMORY_BASIC_INFORMATION info{};
+    for (const uint8_t* at = nullptr; VirtualQuery(at, &info, sizeof info) == sizeof info;) {
+        const uint8_t* start = static_cast<const uint8_t*>(info.BaseAddress);
+        at = start + info.RegionSize;
+        const DWORD how = info.Protect;
+        // Plain readable data only; write-combined memory (the GPU's) is far too slow to read.
+        if (info.State != MEM_COMMIT || (how & (PAGE_GUARD | PAGE_WRITECOMBINE | PAGE_NOCACHE)) ||
+            !(how & (PAGE_READWRITE | PAGE_WRITECOPY))) {
+            continue;
+        }
+        // ponytail: a pattern lying across two chunks is missed.
+        for (size_t done = 0; done < info.RegionSize; done += chunk.size()) {
+            const size_t n = info.RegionSize - done < chunk.size() ? info.RegionSize - done : chunk.size();
+            if (start + done == chunk.data() || !copy(start + done, chunk.data(), n)) continue;
+            for (size_t o = 0; o + 4 <= n; ++o) {
+                const auto& here = by_start[chunk[o] | chunk[o + 1] << 8];
+                for (size_t i : here) {
+                    const auto& want = patterns[i].bytes;
+                    if (found[i] >= 40 || o + want.size() > n || std::memcmp(&chunk[o], want.data(), want.size()) != 0) continue;
+                    ++found[i];
+                    hits.push_back({reinterpret_cast<uint64_t>(start + done + o), i});
                 }
             }
         }
-        FILE* f = nullptr;
-        if (fopen_s(&f, path.c_str(), "a") != 0 || !f) return;
-        std::fprintf(f, "== search: %zu keys, %zu places\n", keys.size(), hits.size());
-        for (const auto& [address, key] : hits) {
-            uint8_t around[96] = {};
-            copy(reinterpret_cast<const void*>(address - 32), around, sizeof around);
-            std::fprintf(f, "%llx key %llx:", address, key);
-            for (size_t o = 0; o < sizeof around; ++o) std::fprintf(f, "%s%02x", o % 8 ? "" : " ", around[o]);
-            std::fputc('\n', f);
+    }
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "a") != 0 || !f) return;
+    std::fprintf(f, "== search: %zu patterns, %zu places\n", patterns.size(), hits.size());
+    for (const auto& [address, i] : hits) {
+        uint8_t around[256] = {};
+        if (!copy(reinterpret_cast<const void*>(address - 32), around, sizeof around)) {
+            copy(reinterpret_cast<const void*>(address), around + 32, patterns[i].bytes.size());
         }
-        std::fclose(f);
+        std::fprintf(f, "%llx %s:", address, patterns[i].name.c_str());
+        for (size_t o = 0; o < sizeof around; ++o) std::fprintf(f, "%s%02x", o % 8 ? "" : " ", around[o]);
+        std::fputc('\n', f);
+    }
+    std::fclose(f);
+}
+
+// Runs on its own thread: it takes seconds.
+inline void search(std::string path, std::vector<Pattern> patterns) {
+    std::thread([path = std::move(path), patterns = std::move(patterns)] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        scan(path, patterns);
     }).detach();
 }
 

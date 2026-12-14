@@ -141,8 +141,10 @@ void script() {
     float level_before = 0;
     bool poured = false, game_pours = false, shoots = false;
 
-    std::set<uint64_t> driven;  // model keys, for the search
+    const std::vector<probe::Pattern> patterns = probe::read_patterns(g_dir + "vehicle-care-find.txt");
+    ULONGLONG search_at = 0, phone_since = 0;
     bool searched = false;
+    int phone_searches = 0;
     probe::Shot shot, crash_from;
     float body_before = 0, crash_body = 0;
     ULONGLONG report_at = 0;
@@ -171,6 +173,7 @@ void script() {
             ++run.id;
             run.from = clock;
             settling_until = now + 30000;
+            if (!searched) search_at = now + 30000;
             last = {};
             holding_until = 0;
             purse = {};
@@ -185,6 +188,9 @@ void script() {
         // ---- Cash: a payment made from the phone is cut down to the trip.
         if (PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(ped, FALSE) || PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(ped, TRUE)) {
             phone_at = now;
+            if (!phone_since) phone_since = now;
+        } else {
+            phone_since = 0;
         }
         Purse cash = read_purse(ped);
         if (!cash.ok && !purse_warned) {
@@ -212,11 +218,18 @@ void script() {
 
         const bool inside = PED::IS_PED_IN_ANY_VEHICLE(ped, FALSE, FALSE, FALSE) != 0;
 
-        // ---- With the delivery app (any phone use) out: find where the game keeps the cars driven.
-        if (g_record && !searched && driven.size() >= 2 && phone_at == now) {
-            searched = true;
-            say("searching memory for %zu cars driven", driven.size());
-            probe::search(g_dir + "vehicle-care-probe.txt", driven);
+        // ---- Find where the game keeps the registered cars: once in play, and with the delivery app (any phone use) out.
+        const bool on_list = phone_since && now - phone_since >= 8000 && phone_searches < 2;
+        if (g_record && !patterns.empty() && ((search_at && now >= search_at) || on_list)) {
+            if (on_list) {
+                ++phone_searches;
+                phone_since = now;
+            } else {
+                search_at = 0;
+                searched = true;
+            }
+            say("searching memory for %zu patterns (%s)", patterns.size(), on_list ? "phone out" : "in play");
+            probe::search(g_dir + "vehicle-care-probe.txt", patterns);
         }
 
         // ---- The weapon in hand, for the gas can.
@@ -246,7 +259,6 @@ void script() {
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         const float moved = std::hypot(at.x - last_at.x, at.y - last_at.y);
         const bool same = car == last;
-        if (inside) driven.insert(vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, car));  // GET_ENTITY_MODEL, whole
 
         // ---- What a crash changes in the game's records of this car.
         if (g_record && reports < 12) {
