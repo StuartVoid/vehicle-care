@@ -1,14 +1,21 @@
-// Vehicle care: the rule for what a car's condition may do, kept apart from the game so it can be tested.
+// Vehicle care: the rules, kept apart from the game so they can be tested.
 //
 // While the player stays with a car, whatever happens to it is taken as it comes (damage, a gas station, a body
-// shop) and remembered. When the car is come back to as a new one (a delivery, a loaded save, another car in
-// between) it gets back no more than what was remembered. A car that was destroyed comes back as the game gives it.
+// shop) and remembered, stamped with the game's clock. When the car is come back to as a new one (a delivery, a
+// loaded save, another car in between) it gets back no more than what was remembered. A car that was destroyed
+// comes back as the game gives it.
 #pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 
 struct Condition {
     float engine = 0, body = 0, tank = 0;  // health, 1000 is new
     float fuel = 0;                        // the game's own units
     bool destroyed = false;
+    unsigned windows = 0, tyres = 0, doors = 0;  // one bit each: broken, burst, gone
 };
 
 struct Keep {
@@ -23,11 +30,115 @@ inline Condition restore(const Condition& now, const Condition& saved, Keep keep
         if (saved.engine < out.engine - 0.5f) out.engine = saved.engine;
         if (saved.body < out.body - 0.5f) out.body = saved.body;
         if (saved.tank < out.tank - 0.5f) out.tank = saved.tank;
+        out.windows |= saved.windows;
+        out.tyres |= saved.tyres;
+        out.doors |= saved.doors;
     }
     if (keep.fuel && saved.fuel < out.fuel - 0.05f) out.fuel = saved.fuel;
     return out;
 }
 
+inline bool differs(const Condition& a, const Condition& b) {
+    return std::fabs(a.engine - b.engine) > 1 || std::fabs(a.body - b.body) > 1 || std::fabs(a.tank - b.tank) > 1 ||
+           std::fabs(a.fuel - b.fuel) > 0.2f || a.destroyed != b.destroyed || a.windows != b.windows ||
+           a.tyres != b.tyres || a.doors != b.doors;
+}
+
 // Whether the car is to be treated as come back to: another one than last time, or moved further than it can
 // drive between two looks (a quarter of a second), which is a delivery moving it.
 inline bool came_back(bool same_car, float moved_metres) { return !same_car || moved_metres > 50.0f; }
+
+// ---- History --------------------------------------------------------------
+// One car (model and colours) keeps its conditions over the game's clock, so that an older save gets the condition
+// of its own time. A "run" is one stretch of play between two loads.
+
+struct Entry {
+    long long when = 0;  // game clock, seconds
+    Condition c;
+    uint64_t ref_a = 0, ref_b = 0;  // the car's script reference
+    int run = 0;                    // 0: read from the file
+};
+
+struct Run {
+    int id = 1;
+    long long from = 0;  // the game clock when this stretch of play began
+};
+
+// The game clock runs fast: a save and the last change before it are this far apart at most.
+constexpr long long kSlack = 60;
+
+// Whether an entry lies in the past of the present stretch of play.
+inline bool past(const Entry& e, Run run, long long now) {
+    return e.run == run.id ? e.when <= now + kSlack : e.when <= run.from + kSlack;
+}
+
+// The condition to give back: the newest one of this very car, else the newest of its model and colours, leaving
+// out those of a twin that is still out there. Entries are in the order of their time.
+template <class Twin>
+const Entry* recall(const std::vector<Entry>& all, Run run, long long now, uint64_t a, uint64_t b, Twin twin) {
+    const Entry* other = nullptr;
+    for (auto e = all.rbegin(); e != all.rend(); ++e) {
+        if (!past(*e, run, now)) continue;
+        if (e->ref_a == a && e->ref_b == b) return &*e;
+        if (!other && !twin(*e)) other = &*e;
+    }
+    return other;
+}
+
+// Takes down a car's condition. True when the history changed.
+// ponytail: what another stretch of play wrote inside the time this one has covered is dropped, which is wrong if
+// that newer save is loaded again; keeping every branch apart would need the game to say which save this is.
+inline bool remember(std::vector<Entry>& all, Entry e, Run run, size_t cap = 200) {
+    e.run = run.id;
+    const size_t before = all.size();
+    all.erase(std::remove_if(all.begin(), all.end(),
+                             [&](const Entry& o) { return o.run != run.id && o.when > run.from + kSlack && o.when <= e.when; }),
+              all.end());
+    const bool dropped = all.size() != before;
+    for (auto o = all.rbegin(); o != all.rend(); ++o) {
+        if (o->ref_a != e.ref_a || o->ref_b != e.ref_b || !past(*o, run, e.when)) continue;
+        if (!differs(o->c, e.c)) return dropped;
+        if (o->run == run.id && e.when >= o->when && e.when - o->when < kSlack) {
+            o->c = e.c;
+            return true;
+        }
+        break;
+    }
+    all.insert(std::upper_bound(all.begin(), all.end(), e, [](const Entry& x, const Entry& y) { return x.when < y.when; }), e);
+    if (all.size() > cap) {
+        // Thinned where it is densest, so the history still reaches back to the oldest save.
+        size_t drop = 1;
+        for (size_t i = 2; i + 1 < all.size(); ++i) {
+            if (all[i + 1].when - all[i - 1].when < all[drop + 1].when - all[drop - 1].when) drop = i;
+        }
+        all.erase(all.begin() + drop);
+    }
+    return true;
+}
+
+// ---- Money ----------------------------------------------------------------
+
+// How much of a delivery's charge to give back so that only the trip is paid. A price below 0 leaves the game's.
+inline long long refund(long long charged, long long price) {
+    return price < 0 || charged <= price ? 0 : charged - price;
+}
+
+// The items of an inventory's table, walked as the game's own count function walks them (build 1.0.2.1): a count of
+// groups, then the groups of 0x190 bytes, each 16 marks (0x80: empty) and 16 slots of 24 bytes holding the item.
+template <class Each>
+void each_item(const uint8_t* table, Each each) {
+    uint32_t groups;
+    const uint8_t* data;
+    std::memcpy(&groups, table, 4);
+    std::memcpy(&data, table + 8, 8);
+    groups &= 0x0FFFFFFF;
+    for (uint32_t g = 0; data && g < groups; ++g) {
+        const uint8_t* group = data + size_t{g} * 0x190;
+        for (int i = 0; i < 16; ++i) {
+            if (group[i] == 0x80) continue;
+            uint8_t* item;
+            std::memcpy(&item, group + 0x10 + i * 24 + 0x10, 8);
+            if (item) each(item);
+        }
+    }
+}

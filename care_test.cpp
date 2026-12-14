@@ -37,6 +37,72 @@ int main() {
     assert(came_back(true, 300.0f));
     assert(came_back(false, 0.0f));
 
+    // Glass, tyres and doors stay broken; the game may break more.
+    Condition broken = saved;
+    broken.windows = 3, broken.tyres = 2, broken.doors = 1;
+    Condition mended = fresh;
+    mended.windows = 4;
+    c = restore(mended, broken, both);
+    assert(c.windows == 7 && c.tyres == 2 && c.doors == 1);
+    assert(differs(c, mended));
+
+    // History over the game's clock: an older save gets the condition of its own time.
+    const auto none = [](const Entry&) { return false; };
+    std::vector<Entry> cars;
+    const Run first{1, 0};
+    assert(remember(cars, {1000, fresh, 1, 1}, first));
+    assert(remember(cars, {5000, saved, 1, 1}, first));
+    assert(!remember(cars, {6000, saved, 1, 1}, first));  // nothing new
+    const Run older{2, 1200};                              // loaded a save from before the crash
+    assert(recall(cars, older, 1200, 9, 9, none)->c.engine == 1000);
+    const Run newer{3, 7000};
+    assert(recall(cars, newer, 7000, 9, 9, none)->c.engine == 400);
+    assert(recall(cars, Run{4, 10}, 10, 9, 9, none) == nullptr);  // a save from before the car was ever seen
+
+    // Reload and play on: what the abandoned stretch wrote does not come back.
+    assert(remember(cars, {5500, fresh, 1, 1}, older));
+    assert(recall(cars, older, 5600, 1, 1, none)->c.engine == 1000);
+
+    // Two alike: each car's reference finds its own, and a twin still out there is not borrowed from.
+    std::vector<Entry> twins;
+    remember(twins, {100, saved, 1, 1}, first);
+    remember(twins, {200, fresh, 2, 2}, first);
+    assert(recall(twins, first, 300, 1, 1, none)->c.engine == 400);
+    assert(recall(twins, first, 300, 3, 3, [](const Entry& e) { return e.ref_a == 2; })->c.engine == 400);
+    assert(recall(twins, first, 300, 3, 3, [](const Entry&) { return true; }) == nullptr);
+
+    // The history stays short and keeps its oldest and newest.
+    std::vector<Entry> long_drive;
+    for (int i = 0; i < 500; ++i) {
+        remember(long_drive, {i * 100, {1000, 1000, 1000, 500.0f - i, false}, 1, 1}, first, 50);
+    }
+    assert(long_drive.size() == 50 && long_drive.front().when == 0 && long_drive.back().when == 49900);
+
+    // Only the trip is paid; a cheaper charge and an unset price are left alone.
+    assert(refund(900, 100) == 800);
+    assert(refund(60, 100) == 0);
+    assert(refund(900, -1) == 0);
+    assert(refund(900, 0) == 900);
+
+    // The item table is walked over its groups, skipping empty slots.
+    uint8_t items[3][8] = {};
+    std::vector<uint8_t> groups(2 * 0x190, 0x80);
+    const auto put = [&](int group, int slot, uint8_t* item) {
+        groups[group * 0x190 + slot] = 0x11;
+        std::memcpy(&groups[group * 0x190 + 0x10 + slot * 24 + 0x10], &item, 8);
+    };
+    put(0, 0, items[0]);
+    put(0, 15, items[1]);
+    put(1, 7, items[2]);
+    uint8_t table[16] = {};
+    const uint32_t count = 2;
+    const uint8_t* data = groups.data();
+    std::memcpy(table, &count, 4);
+    std::memcpy(table + 8, &data, 8);
+    std::vector<uint8_t*> found;
+    each_item(table, [&](uint8_t* item) { found.push_back(item); });
+    assert(found.size() == 3 && found[0] == items[0] && found[1] == items[1] && found[2] == items[2]);
+
     std::puts("care_test: ok");
     return 0;
 }

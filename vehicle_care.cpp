@@ -1,22 +1,22 @@
 // Vehicle care (ViceHook plugin): a car keeps its damage and its fuel between deliveries and saves.
 //
-// It watches the car the player is in, or was last in, remembers its engine, body and tank health and its fuel in
-// mods\vehicle-care.txt, and gives no more than that back when the car returns as a new one. The rule is in
-// care.h. Settings are in mods\vehicle-care.ini (keep_damage, keep_fuel); what it did is in mods\vehicle-care.log.
-//
-// Limits: a car is known by its model and two colours (this game gives scripts no number plate), and only health
-// values come back, not dents or broken glass.
+// It watches the car the player is in, or was last in, keeps a history of its condition over the game's clock in
+// mods\vehicle-care.txt, and gives no more than that back when the car returns as a new one. A payment made from the
+// phone is cut down to the price of the trip, and a gas can refuels if the game's own does not. The rules are in
+// care.h, the cash in money.h. Settings are in mods\vehicle-care.ini; what it did is in mods\vehicle-care.log.
 #include <windows.h>
 
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <tuple>
 
 #include "care.h"
 #include "main.h"
+#include "money.h"
 #include "natives.h"
 
 namespace {
@@ -24,13 +24,15 @@ namespace {
 // Not in the native list by these names; the ids called by worldsmith by worldsmithh (GPL-3.0-or-later).
 constexpr uint64_t GET_PETROL_CAPACITY_AND_LEVEL = 0x9D3825FF88C2ACF0ull;
 constexpr uint64_t SET_PETROL_LEVEL_FRACTION = 0x27AF2B2CB362AC7Bull;
+constexpr Hash kGasCan = 0xA2FB1CAE;
 
 using Key = std::tuple<Hash, int, int>;  // model, two colours
 
-HMODULE g_module;
 std::string g_dir;
 Keep g_keep;
-std::map<Key, Condition> g_saved;
+int g_price = 100;  // a delivery's trip; below 0 the game's charge stands
+bool g_gas_can = true;
+std::map<Key, std::vector<Entry>> g_saved;
 
 void say(const char* format, ...) {
     FILE* f = nullptr;
@@ -48,10 +50,11 @@ void load() {
     if (fopen_s(&f, (g_dir + "vehicle-care.txt").c_str(), "r") != 0 || !f) return;
     unsigned model;
     int a, b, destroyed;
-    Condition c;
-    while (fscanf_s(f, "%u %d %d %f %f %f %f %d", &model, &a, &b, &c.engine, &c.body, &c.tank, &c.fuel, &destroyed) == 8) {
-        c.destroyed = destroyed != 0;
-        g_saved[{model, a, b}] = c;
+    Entry e;
+    while (fscanf_s(f, "%u %d %d %lld %f %f %f %f %d %u %u %u %llu %llu", &model, &a, &b, &e.when, &e.c.engine, &e.c.body,
+                    &e.c.tank, &e.c.fuel, &destroyed, &e.c.windows, &e.c.tyres, &e.c.doors, &e.ref_a, &e.ref_b) == 14) {
+        e.c.destroyed = destroyed != 0;
+        g_saved[{model, a, b}].push_back(e);
     }
     std::fclose(f);
 }
@@ -61,34 +64,79 @@ void save() {
     const std::string path = g_dir + "vehicle-care.txt", next = path + ".new";
     FILE* f = nullptr;
     if (fopen_s(&f, next.c_str(), "w") != 0 || !f) return;
-    for (const auto& [key, c] : g_saved) {
-        std::fprintf(f, "%u %d %d %.1f %.1f %.1f %.3f %d\n", std::get<0>(key), std::get<1>(key), std::get<2>(key), c.engine, c.body,
-                     c.tank, c.fuel, c.destroyed ? 1 : 0);
+    for (const auto& [key, history] : g_saved) {
+        for (const Entry& e : history) {
+            std::fprintf(f, "%u %d %d %lld %.1f %.1f %.1f %.3f %d %u %u %u %llu %llu\n", std::get<0>(key), std::get<1>(key),
+                         std::get<2>(key), e.when, e.c.engine, e.c.body, e.c.tank, e.c.fuel, e.c.destroyed ? 1 : 0,
+                         e.c.windows, e.c.tyres, e.c.doors, e.ref_a, e.ref_b);
+        }
     }
     std::fclose(f);
     MoveFileExA(next.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
-bool setting(const char* name) {
-    return GetPrivateProfileIntA("vehicle-care", name, 1, (g_dir + "vehicle-care.ini").c_str()) != 0;
+int setting(const char* name, int otherwise) {
+    char value[16] = {};
+    GetPrivateProfileStringA("vehicle-care", name, "", value, sizeof value, (g_dir + "vehicle-care.ini").c_str());
+    return value[0] ? std::atoi(value) : otherwise;
 }
 
-bool differs(const Condition& a, const Condition& b) {
-    return std::fabs(a.engine - b.engine) > 1 || std::fabs(a.body - b.body) > 1 || std::fabs(a.tank - b.tank) > 1 ||
-           std::fabs(a.fuel - b.fuel) > 0.2f || a.destroyed != b.destroyed;
+Condition look_at(Vehicle car, float level) {
+    Condition c;
+    c.engine = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(car);
+    c.body = VEHICLE::GET_VEHICLE_BODY_HEALTH(car);
+    c.tank = VEHICLE::GET_VEHICLE_PETROL_TANK_HEALTH(car);
+    c.fuel = level;
+    c.destroyed = c.engine <= 0 || !VEHICLE::IS_VEHICLE_DRIVEABLE(car, FALSE, FALSE);
+    for (int i = 0; i < 8; ++i) {
+        if (!VEHICLE::IS_VEHICLE_WINDOW_INTACT(car, i)) c.windows |= 1u << i;
+        if (VEHICLE::IS_VEHICLE_TYRE_BURST(car, i, FALSE)) c.tyres |= 1u << i;
+        if (i < 6 && VEHICLE::_IS_VEHICLE_DOOR_BROKEN(car, i)) c.doors |= 1u << i;
+    }
+    return c;
+}
+
+void give(Vehicle car, const Condition& want, const Condition& seen, float capacity) {
+    if (want.engine != seen.engine) VEHICLE::SET_VEHICLE_ENGINE_HEALTH(car, want.engine);
+    if (want.body != seen.body) VEHICLE::SET_VEHICLE_BODY_HEALTH(car, want.body);
+    if (want.tank != seen.tank) VEHICLE::SET_VEHICLE_PETROL_TANK_HEALTH(car, want.tank);
+    if (want.fuel != seen.fuel) vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, want.fuel / capacity);
+    for (int i = 0; i < 8; ++i) {
+        const unsigned bit = 1u << i;
+        if (want.windows & ~seen.windows & bit) VEHICLE::REMOVE_VEHICLE_WINDOW(car, i);
+        if (want.tyres & ~seen.tyres & bit) VEHICLE::SET_VEHICLE_TYRE_BURST(car, i, FALSE, 1000.0f);
+        if (want.doors & ~seen.doors & bit) VEHICLE::SET_VEHICLE_DOOR_BROKEN(car, i, TRUE);
+    }
 }
 
 void script() {
-    g_keep = {setting("keep_damage"), setting("keep_fuel")};
+    g_keep = {setting("keep_damage", 1) != 0, setting("keep_fuel", 1) != 0};
+    g_price = setting("delivery_price", 100);
+    g_gas_can = setting("gas_can", 1) != 0;
     load();
-    say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d", g_saved.size(), g_keep.damage, g_keep.fuel);
+    say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, delivery price %d, gas can %d", g_saved.size(),
+        g_keep.damage, g_keep.fuel, g_price, g_gas_can);
+
+    Run run;
+    long long clock_before = 0;
+    ULONGLONG settling_until = 0;  // the clock may be restored a moment after the loading screen
+    bool loading = true;
 
     Vehicle last{};
     Vector3 last_at{};
-    Condition on_disk_guard{};
+    Condition held{};
     ULONGLONG holding_until = 0, save_at = 0;
-    int cash = 0;
     bool dirty = false;
+
+    Purse purse;
+    bool purse_warned = false;
+    ULONGLONG phone_at = 0, refunded_at = 0;
+    long long refunded = 0;  // given back for a delivery whose car has not turned up yet
+
+    uint64_t weapon = 0;
+    int pouring = 0;
+    float level_before = 0;
+    bool poured = false, game_pours = false;
 
     for (;;) {
         WAIT(250);
@@ -101,20 +149,67 @@ void script() {
 
         // A loading screen can leave the same reference on a car made anew.
         if (DLC::GET_IS_LOADING_SCREEN_ACTIVE()) {
-            last = {};
+            loading = true;
             continue;
         }
-
         const Ped ped = PLAYER::PLAYER_PED_ID();
         if (!ped.valid()) continue;
-        // Money, written down as it changes: what a delivery costs is not known yet.
-        const int money = static_cast<int>(PED::GET_PED_MONEY(ped));
-        if (money != cash) {
-            say("cash %d -> %d", cash, money);
-            cash = money;
+
+        const long long clock = CLOCK::VI_GET_CLOCK_EPOCH_SECONDS();
+        if (loading || clock < clock_before - kSlack) {
+            loading = false;
+            ++run.id;
+            run.from = clock;
+            settling_until = now + 30000;
+            last = {};
+            holding_until = 0;
+            purse = {};
+            phone_at = 0;
+            refunded = 0;
+            say("play starts at game time %lld", clock);
+        } else if (now < settling_until) {
+            run.from = clock;
         }
+        clock_before = clock;
+
+        // ---- Cash: a payment made from the phone is cut down to the trip.
+        if (PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(ped, FALSE) || PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(ped, TRUE)) {
+            phone_at = now;
+        }
+        Purse cash = read_purse(ped);
+        if (!cash.ok && !purse_warned) {
+            purse_warned = true;
+            say("cash: cannot be read as the game counts it; delivery prices are left alone");
+        }
+        if (cash.ok && purse.ok && cash.total != purse.total) {
+            const bool on_phone = phone_at != 0 && now - phone_at < 15000;
+            say("cash %lld -> %lld (%s)", purse.total, cash.total, on_phone ? "phone out" : "no phone");
+            const long long back = on_phone ? refund(purse.total - cash.total, g_price) : 0;
+            if (back > 0) {
+                const long long charged = purse.total - cash.total;
+                give_back(purse, cash, back);
+                cash = read_purse(ped);
+                refunded += back;
+                refunded_at = now;
+                say("delivery: charged %lld, trip %d, gave back %lld; cash now %lld", charged, g_price, back, cash.total);
+                char note[96];
+                std::snprintf(note, sizeof note, "Delivery: $%d for the trip ($%lld returned)", g_price, back);
+                showNotification(note);
+            }
+        }
+        purse = cash;
+        if (refunded && now - refunded_at > 15 * 60 * 1000) refunded = 0;
 
         const bool inside = PED::IS_PED_IN_ANY_VEHICLE(ped, FALSE, FALSE, FALSE) != 0;
+
+        // ---- The weapon in hand, for the gas can.
+        uint64_t held_weapon[4] = {};  // room for more than the hash, should the game write it
+        WEAPON::GET_CURRENT_PED_WEAPON(ped, reinterpret_cast<Any>(held_weapon), 0, TRUE);
+        if (held_weapon[0] != weapon) {
+            weapon = held_weapon[0];
+            say("weapon in hand %llu", weapon);
+        }
+
         const Vehicle car = inside ? PED::GET_VEHICLE_PED_IS_USING(ped, FALSE) : PLAYER::GET_PLAYERS_LAST_VEHICLE();
         if (!car.valid() || !ENTITY::DOES_ENTITY_EXIST(car)) {
             last = {};
@@ -123,54 +218,84 @@ void script() {
 
         float capacity = 0, level = 0;
         vh::invoke<void>(GET_PETROL_CAPACITY_AND_LEVEL, car, &capacity, &level);
-        Condition seen;
-        seen.engine = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(car);
-        seen.body = VEHICLE::GET_VEHICLE_BODY_HEALTH(car);
-        seen.tank = VEHICLE::GET_VEHICLE_PETROL_TANK_HEALTH(car);
-        seen.fuel = level;
         // Nothing read: a car still loading. Bikes and boats without a tank report no capacity.
         if (capacity <= 0 || !std::isfinite(level)) continue;
-        seen.destroyed = seen.engine <= 0 || !VEHICLE::IS_VEHICLE_DRIVEABLE(car, FALSE, FALSE);
+        Condition seen = look_at(car, level);
 
         Any first = 0, second = 0;
         VEHICLE::GET_VEHICLE_COLOURS(car, reinterpret_cast<Any>(&first), reinterpret_cast<Any>(&second));
         const Key key{ENTITY::GET_ENTITY_MODEL(car), static_cast<int>(first), static_cast<int>(second)};
 
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
-        const float moved = std::sqrt((at.x - last_at.x) * (at.x - last_at.x) + (at.y - last_at.y) * (at.y - last_at.y));
-        const bool back = came_back(car == last, moved);
+        const float moved = std::hypot(at.x - last_at.x, at.y - last_at.y);
+        const bool same = car == last;
+        const bool back = came_back(same, moved);
         last = car;
         last_at = at;
 
-        const auto found = g_saved.find(key);
-        if (back && found != g_saved.end()) {
-            on_disk_guard = found->second;
-            // Held for a few seconds: a delivery may repair the car after it has appeared.
-            holding_until = now + 5000;
-            say("car %u (%d, %d) is back: had engine %.0f body %.0f tank %.0f fuel %.1f; comes as engine %.0f body %.0f tank %.0f fuel %.1f",
-                std::get<0>(key), std::get<1>(key), std::get<2>(key), on_disk_guard.engine, on_disk_guard.body, on_disk_guard.tank,
-                on_disk_guard.fuel, seen.engine, seen.body, seen.tank, seen.fuel);
-        } else if (back) {
+        if (back) {
             holding_until = 0;
+            const auto found = g_saved.find(key);
+            const Entry* had = nullptr;
+            if (found != g_saved.end()) {
+                had = recall(found->second, run, clock, car.a, car.b, [&](const Entry& e) {
+                    const Vehicle other{e.ref_a, e.ref_b};
+                    return e.run == run.id && other != car && ENTITY::DOES_ENTITY_EXIST(other);
+                });
+                say("car %u (%d, %d) ref %llx:%llx at game time %lld: %s", std::get<0>(key), std::get<1>(key),
+                    std::get<2>(key), car.a, car.b, clock,
+                    had ? "is back" : "nothing to give back (a twin, or a save from before it was seen)");
+            }
+            if (had) {
+                held = had->c;
+                // Held for a few seconds: a delivery may repair the car after it has appeared.
+                holding_until = now + 5000;
+                say("had ref %llx:%llx engine %.0f body %.0f tank %.0f fuel %.1f glass %u tyres %u doors %u; comes as engine "
+                    "%.0f body %.0f tank %.0f fuel %.1f glass %u tyres %u doors %u",
+                    had->ref_a, had->ref_b, held.engine, held.body, held.tank, held.fuel, held.windows, held.tyres, held.doors,
+                    seen.engine, seen.body, seen.tank, seen.fuel, seen.windows, seen.tyres, seen.doors);
+                // A wreck comes back repaired, and that repair is paid for in full.
+                if (refunded && held.destroyed && cash.ok) {
+                    take(cash, refunded);
+                    purse = read_purse(ped);
+                    say("delivery: it was destroyed, so the repair is charged: %lld", refunded);
+                }
+                refunded = 0;
+            }
         }
 
         if (now < holding_until) {
-            const Condition want = restore(seen, on_disk_guard, g_keep);
+            const Condition want = restore(seen, held, g_keep);
             if (differs(want, seen)) {
-                if (want.engine != seen.engine) VEHICLE::SET_VEHICLE_ENGINE_HEALTH(car, want.engine);
-                if (want.body != seen.body) VEHICLE::SET_VEHICLE_BODY_HEALTH(car, want.body);
-                if (want.tank != seen.tank) VEHICLE::SET_VEHICLE_PETROL_TANK_HEALTH(car, want.tank);
-                if (want.fuel != seen.fuel) vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, want.fuel / capacity);
-                say("given back: engine %.0f body %.0f tank %.0f fuel %.1f", want.engine, want.body, want.tank, want.fuel);
+                give(car, want, seen, capacity);
+                say("given back: engine %.0f body %.0f tank %.0f fuel %.1f glass %u tyres %u doors %u", want.engine, want.body,
+                    want.tank, want.fuel, want.windows, want.tyres, want.doors);
             }
             seen = want;
         }
 
-        Condition& kept = g_saved[key];
-        if (differs(kept, seen)) {
-            kept = seen;
-            dirty = true;
+        // ---- The gas can: only fills what the game's own has not filled.
+        VhPad pad{};
+        const bool trigger = (getPadState(&pad) && pad.rightTrigger > 128) || (GetAsyncKeyState(VK_LBUTTON) & 0x8000);
+        const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+        const bool at_the_car = !inside && std::hypot(me.x - at.x, me.y - at.y) < 4.0f;
+        const bool pour = g_gas_can && static_cast<Hash>(weapon) == kGasCan && trigger && at_the_car;
+        if (pouring && same && !poured && !game_pours && seen.fuel > level_before + 0.2f) {
+            game_pours = true;
+            say("gas can: the game fills the tank itself");
         }
+        pouring = pour ? pouring + 1 : 0;
+        poured = false;
+        // Two seconds of grace for the game to fill first. ponytail: the can does not run down.
+        if (pouring > 8 && !game_pours && seen.fuel < capacity) {
+            seen.fuel = std::min(capacity, seen.fuel + capacity * 0.02f);
+            vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, seen.fuel / capacity);
+            holding_until = 0;
+            poured = true;
+        }
+        level_before = seen.fuel;
+
+        if (remember(g_saved[key], {clock, seen, car.a, car.b}, run)) dirty = true;
     }
 }
 
@@ -178,7 +303,6 @@ void script() {
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        g_module = module;
         char path[MAX_PATH] = {};
         GetModuleFileNameA(module, path, MAX_PATH);
         g_dir = path;

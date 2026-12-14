@@ -10,6 +10,7 @@ add_library(vehicle-care SHARED vehicle_care.cpp)
 target_include_directories(vehicle-care PRIVATE "${VICEHOOK_SDK}")
 target_link_libraries(vehicle-care PRIVATE "${VICEHOOK_LIB}")
 target_compile_options(vehicle-care PRIVATE /W3 /bigobj /utf-8)
+target_compile_definitions(vehicle-care PRIVATE NOMINMAX)
 set_target_properties(vehicle-care PROPERTIES SUFFIX ".asi")
 
 add_executable(care_test care_test.cpp)

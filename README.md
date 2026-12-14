@@ -2,19 +2,29 @@
 
 A ViceHook plugin: cars keep their damage and fuel between deliveries and saves.
 
-It watches the car you are in, or were last in, and remembers its engine, body and fuel tank health and its fuel.
-When that car comes back as a new one (delivered by phone, or after loading a save), it gets back no more than what
-it had. While you stay with a car nothing is held: damage, gas stations and body shops work as usual.
+It watches the car you are in, or were last in, and remembers its condition. When that car comes back as a new one
+(delivered by phone, or after loading a save), it gets back no more than what it had. While you stay with a car
+nothing is held: damage, gas stations and body shops work as usual.
 
-A car that was destroyed comes back as the game gives it, repaired.
+- **Damage:** engine, body and fuel tank health, broken glass, burst tyres and missing doors.
+- **Fuel:** never more than it had.
+- **Older saves:** the history is kept over the game's clock, so an older save gets the car as it was then.
+- **Delivery price:** a charge made from the phone is cut down to the price of the trip. A car that was destroyed
+  comes back repaired, and that repair is charged in full.
+- **Gas can:** hold the gas can next to your car and hold the trigger (or left mouse button). The plugin fills the tank
+  if the game has not started to after two seconds.
 
 ## Limits
 
-- A car is told apart by its model and two colours; the game gives scripts no number plate. Two cars alike in all
-  three share one record.
-- Only health values and fuel come back. Dents, broken glass and flat tyres are not kept.
-- The price of a delivery is not changed. Changes to your cash are written to the log.
-- Loading an older save does not undo damage recorded since.
+- Dents are not kept: the game has no way for a plugin to read or set them.
+- A car is told apart by its model and two colours, and by its in-game reference while that lasts. Two cars alike in
+  model and colours can still be mixed up after a load.
+- Any payment made with the phone out is taken for a delivery. Set `delivery_price=-1` to leave charges alone.
+- The cash is written in the game's memory, on Xbox Series build 1.0.2.1 only. On any other build, or if the balance
+  does not read as the game counts it, charges are left as they are.
+- Loading an older save and playing on replaces what was recorded after it, so a newer save loaded afterwards may
+  get the older branch's condition.
+- The gas can does not run down.
 
 ## Install
 
@@ -23,7 +33,7 @@ Needs [ViceHook](https://github.com/0x000NULL/vicehook) in the game folder. Put 
 
 | File in `mods` | What it is |
 | --- | --- |
-| `vehicle-care.ini` | `keep_damage` and `keep_fuel`, 1 or 0 |
+| `vehicle-care.ini` | `keep_damage`, `keep_fuel`, `gas_can` (1 or 0) and `delivery_price` |
 | `vehicle-care.txt` | What is remembered of each car; delete it to forget |
 | `vehicle-care.log` | What the plugin did |
 
