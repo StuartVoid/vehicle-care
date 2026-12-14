@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <excpt.h>
 #include <vector>
 
 struct Condition {
@@ -55,7 +56,7 @@ inline bool facing(float heading, float dx, float dy) {
 }
 
 // ---- History --------------------------------------------------------------
-// One car (model and colours) keeps its conditions over the game's clock, so that an older save gets the condition
+// One car (model) keeps its conditions over the game's clock, so that an older save gets the condition
 // of its own time. A "run" is one stretch of play between two loads.
 
 struct Entry {
@@ -78,7 +79,7 @@ inline bool past(const Entry& e, Run run, long long now) {
     return e.run == run.id ? e.when <= now + kSlack : e.when <= run.from + kSlack;
 }
 
-// The condition to give back: the newest one of this very car, else the newest of its model and colours, leaving
+// The condition to give back: the newest one of this very car, else the newest of its model, leaving
 // out those of a twin that is still out there. Entries are in the order of their time.
 template <class Twin>
 const Entry* recall(const std::vector<Entry>& all, Run run, long long now, uint64_t a, uint64_t b, Twin twin) {
@@ -146,5 +147,61 @@ void each_item(const uint8_t* table, Each each) {
             std::memcpy(&item, group + 0x10 + i * 24 + 0x10, 8);
             if (item) each(item);
         }
+    }
+}
+
+// The player's cash stacks. The game may hold more of them than it counts (`shown`), so a charge is told by the
+// count and undone on the stacks that went down by it.
+struct Purse {
+    static constexpr int kMost = 8;
+    uint8_t* item[kMost] = {};
+    long long count[kMost] = {};
+    int n = 0;
+    long long total = 0;  // of all the stacks
+    int shown = 0;        // the game's own count
+    bool ok = false;
+};
+
+inline void write_count(uint8_t* item, long long value) {
+    __try {
+        std::memcpy(item + 0x18, &value, sizeof value);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Gives back money just taken: to the stacks it came out of, any rest to the first. Returns the first one given to.
+inline uint8_t* give_back(const Purse& before, Purse& now, long long amount) {
+    uint8_t* to = nullptr;
+    for (int i = 0; i < now.n && amount > 0; ++i) {
+        for (int j = 0; j < before.n; ++j) {
+            if (before.item[j] != now.item[i] || before.count[j] <= now.count[i]) continue;
+            const long long back = std::min(before.count[j] - now.count[i], amount);
+            now.count[i] += back;
+            amount -= back;
+            write_count(now.item[i], now.count[i]);
+            if (!to) to = now.item[i];
+        }
+    }
+    if (amount > 0 && now.n > 0) write_count(now.item[0], now.count[0] += amount);
+    return to;
+}
+
+// Takes money, from `first` (a stack the game is known to count) and then from the fullest down. Never below nothing.
+inline void take(Purse& now, long long amount, const uint8_t* first) {
+    while (amount > 0) {
+        int from = -1;
+        for (int i = 0; i < now.n; ++i) {
+            if (now.count[i] <= 0) continue;
+            if (now.item[i] == first) {
+                from = i;
+                break;
+            }
+            if (from < 0 || now.count[i] > now.count[from]) from = i;
+        }
+        if (from < 0) return;
+        const long long taken = std::min(now.count[from], amount);
+        now.count[from] -= taken;
+        amount -= taken;
+        write_count(now.item[from], now.count[from]);
     }
 }

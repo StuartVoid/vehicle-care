@@ -12,7 +12,6 @@
 #include <cstdlib>
 #include <map>
 #include <string>
-#include <tuple>
 
 #include "care.h"
 #include "main.h"
@@ -27,14 +26,13 @@ constexpr uint64_t GET_PETROL_CAPACITY_AND_LEVEL = 0x9D3825FF88C2ACF0ull;
 constexpr uint64_t SET_PETROL_LEVEL_FRACTION = 0x27AF2B2CB362AC7Bull;
 constexpr Hash kGasCan = 0xA2FB1CAE;
 
-using Key = std::tuple<Hash, int, int>;  // model, two colours
 
 std::string g_dir;
 Keep g_keep;
 int g_price = 100;  // a delivery's trip; below 0 the game's charge stands
 bool g_gas_can = true;
 bool g_record = true;  // the dent and registered-vehicle recordings (probe.h)
-std::map<Key, std::vector<Entry>> g_saved;
+std::map<Hash, std::vector<Entry>> g_saved;  // by model
 
 void say(const char* format, ...) {
     FILE* f = nullptr;
@@ -51,12 +49,12 @@ void load() {
     FILE* f = nullptr;
     if (fopen_s(&f, (g_dir + "vehicle-care.txt").c_str(), "r") != 0 || !f) return;
     unsigned model;
-    int a, b, destroyed;
+    int destroyed;
     Entry e;
-    while (fscanf_s(f, "%u %d %d %lld %f %f %f %f %d %u %u %u %llu %llu", &model, &a, &b, &e.when, &e.c.engine, &e.c.body,
-                    &e.c.tank, &e.c.fuel, &destroyed, &e.c.windows, &e.c.tyres, &e.c.doors, &e.ref_a, &e.ref_b) == 14) {
+    while (fscanf_s(f, "%u %lld %f %f %f %f %d %u %u %u %llu %llu", &model, &e.when, &e.c.engine, &e.c.body, &e.c.tank,
+                    &e.c.fuel, &destroyed, &e.c.windows, &e.c.tyres, &e.c.doors, &e.ref_a, &e.ref_b) == 12) {
         e.c.destroyed = destroyed != 0;
-        g_saved[{model, a, b}].push_back(e);
+        g_saved[model].push_back(e);
     }
     std::fclose(f);
 }
@@ -66,10 +64,9 @@ void save() {
     const std::string path = g_dir + "vehicle-care.txt", next = path + ".new";
     FILE* f = nullptr;
     if (fopen_s(&f, next.c_str(), "w") != 0 || !f) return;
-    for (const auto& [key, history] : g_saved) {
+    for (const auto& [model, history] : g_saved) {
         for (const Entry& e : history) {
-            std::fprintf(f, "%u %d %d %lld %.1f %.1f %.1f %.3f %d %u %u %u %llu %llu\n", std::get<0>(key), std::get<1>(key),
-                         std::get<2>(key), e.when, e.c.engine, e.c.body, e.c.tank, e.c.fuel, e.c.destroyed ? 1 : 0,
+            std::fprintf(f, "%u %lld %.1f %.1f %.1f %.3f %d %u %u %u %llu %llu\n", model, e.when, e.c.engine, e.c.body, e.c.tank, e.c.fuel, e.c.destroyed ? 1 : 0,
                          e.c.windows, e.c.tyres, e.c.doors, e.ref_a, e.ref_b);
         }
     }
@@ -132,7 +129,8 @@ void script() {
     bool dirty = false;
 
     Purse purse;
-    bool purse_warned = false;
+    bool purse_warned = false, purse_told = false;
+    uint8_t* refunded_to = nullptr;
     ULONGLONG phone_at = 0, refunded_at = 0;
     long long refunded = 0;  // given back for a delivery whose car has not turned up yet
 
@@ -195,19 +193,25 @@ void script() {
         Purse cash = read_purse(ped);
         if (!cash.ok && !purse_warned) {
             purse_warned = true;
-            say("cash: cannot be read as the game counts it; delivery prices are left alone");
+            say("cash: cannot be read; delivery prices are left alone");
         }
-        if (cash.ok && purse.ok && cash.total != purse.total) {
+        if (cash.ok && !purse_told) {
+            purse_told = true;
+            say("cash: the game counts %d; %d stacks hold %lld", cash.shown, cash.n, cash.total);
+        }
+        if (cash.ok && purse.ok && cash.shown != purse.shown) {
             const bool on_phone = phone_at != 0 && now - phone_at < 15000;
-            say("cash %lld -> %lld (%s)", purse.total, cash.total, on_phone ? "phone out" : "no phone");
-            const long long back = on_phone ? refund(purse.total - cash.total, g_price) : 0;
+            const long long charged = static_cast<long long>(purse.shown) - cash.shown;
+            const long long moved = purse.total - cash.total;
+            say("cash %d -> %d (%s), stacks moved %lld", purse.shown, cash.shown, on_phone ? "phone out" : "no phone", moved);
+            // Only when the stacks read here are the ones that paid.
+            const long long back = on_phone && moved == charged ? refund(charged, g_price) : 0;
             if (back > 0) {
-                const long long charged = purse.total - cash.total;
-                give_back(purse, cash, back);
+                refunded_to = give_back(purse, cash, back);
                 cash = read_purse(ped);
                 refunded += back;
                 refunded_at = now;
-                say("delivery: charged %lld, trip %d, gave back %lld; cash now %lld", charged, g_price, back, cash.total);
+                say("delivery: charged %lld, trip %d, gave back %lld; cash now %d", charged, g_price, back, cash.shown);
                 char note[96];
                 std::snprintf(note, sizeof note, "Delivery: $%d for the trip ($%lld returned)", g_price, back);
                 showNotification(note);
@@ -252,9 +256,7 @@ void script() {
         if (capacity <= 0 || !std::isfinite(level)) continue;
         Condition seen = look_at(car, level);
 
-        Any first = 0, second = 0;
-        VEHICLE::GET_VEHICLE_COLOURS(car, reinterpret_cast<Any>(&first), reinterpret_cast<Any>(&second));
-        const Key key{ENTITY::GET_ENTITY_MODEL(car), static_cast<int>(first), static_cast<int>(second)};
+        const Hash key = ENTITY::GET_ENTITY_MODEL(car);
 
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         const float moved = std::hypot(at.x - last_at.x, at.y - last_at.y);
@@ -284,6 +286,8 @@ void script() {
         last_at = at;
 
         if (back) {
+            say("car %u ref %llx:%llx: engine %.0f body %.0f fuel %.1f of %.0f", key, car.a, car.b, seen.engine, seen.body,
+                seen.fuel, capacity);
             holding_until = 0;
             const auto found = g_saved.find(key);
             const Entry* had = nullptr;
@@ -292,8 +296,7 @@ void script() {
                     const Vehicle other{e.ref_a, e.ref_b};
                     return e.run == run.id && other != car && ENTITY::DOES_ENTITY_EXIST(other);
                 });
-                say("car %u (%d, %d) ref %llx:%llx at game time %lld: %s", std::get<0>(key), std::get<1>(key),
-                    std::get<2>(key), car.a, car.b, clock,
+                say("car %u at game time %lld: %s", key, clock,
                     had ? "is back" : "nothing to give back (a twin, or a save from before it was seen)");
             }
             if (had) {
@@ -306,7 +309,7 @@ void script() {
                     seen.engine, seen.body, seen.tank, seen.fuel, seen.windows, seen.tyres, seen.doors);
                 // A wreck comes back repaired, and that repair is paid for in full.
                 if (refunded && held.destroyed && cash.ok) {
-                    take(cash, refunded);
+                    take(cash, refunded, refunded_to);
                     purse = read_purse(ped);
                     say("delivery: it was destroyed, so the repair is charged: %lld", refunded);
                 }

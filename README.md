@@ -17,8 +17,8 @@ nothing is held: damage, gas stations and body shops work as usual.
 ## Limits
 
 - Dents are not kept: the game has no way for a plugin to read or set them.
-- A car is told apart by its model and two colours, and by its in-game reference while that lasts. Two cars alike in
-  model and colours can still be mixed up after a load.
+- A car is told apart by its model, and by its in-game reference while that lasts. Two cars of the same model can be
+  mixed up after a load.
 - Any payment made with the phone out is taken for a delivery. Set `delivery_price=-1` to leave charges alone.
 - The cash is written in the game's memory, on Xbox Series build 1.0.2.1 only. On any other build, or if the balance
   does not read as the game counts it, charges are left as they are.

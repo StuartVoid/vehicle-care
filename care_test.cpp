@@ -103,6 +103,25 @@ int main() {
     each_item(table, [&](uint8_t* item) { found.push_back(item); });
     assert(found.size() == 3 && found[0] == items[0] && found[1] == items[1] && found[2] == items[2]);
 
+    // A charge goes back to the stacks it came out of; a later bill is taken from the same one first.
+    uint8_t stacks[2][0x20] = {};
+    const auto held = [&](int i) {
+        long long v;
+        std::memcpy(&v, stacks[i] + 0x18, 8);
+        return v;
+    };
+    Purse before;
+    before.n = 2;
+    before.item[0] = stacks[0], before.item[1] = stacks[1];
+    before.count[0] = 9000, before.count[1] = 1000;
+    Purse after = before;
+    after.count[1] = 100;  // 900 paid out of the small stack
+    write_count(stacks[0], 9000);
+    write_count(stacks[1], 100);
+    assert(give_back(before, after, 800) == stacks[1] && held(1) == 900 && held(0) == 9000);
+    take(after, 1000, stacks[1]);
+    assert(held(1) == 0 && held(0) == 8900);
+
     // Pouring needs the car in front.
     assert(facing(0, 0, 2) && !facing(0, 0, -2) && !facing(0, 2, 0));
     assert(facing(90, -2, 0) && facing(180, 0, -2) && facing(270, 2, 0.5f));
