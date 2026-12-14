@@ -13,7 +13,7 @@
 #include <vector>
 
 struct Condition {
-    float engine = 0, body = 0, tank = 0;  // health, 1000 is new
+    float engine = 0, body = 0, tank = 0;  // health as the game measures it: 1 is new, 0 is gone
     float fuel = 0;                        // the game's own units
     bool destroyed = false;
     unsigned windows = 0, tyres = 0, doors = 0;  // one bit each: broken, burst, gone
@@ -23,14 +23,16 @@ struct Keep {
     bool damage = true, fuel = true;
 };
 
+constexpr float kWorse = 0.003f;  // a difference in health that is more than noise
+
 // What the car should have now, given what was remembered of it.
 inline Condition restore(const Condition& now, const Condition& saved, Keep keep) {
     Condition out = now;
     if (saved.destroyed) return out;
     if (keep.damage) {
-        if (saved.engine < out.engine - 0.5f) out.engine = saved.engine;
-        if (saved.body < out.body - 0.5f) out.body = saved.body;
-        if (saved.tank < out.tank - 0.5f) out.tank = saved.tank;
+        if (saved.engine < out.engine - kWorse) out.engine = saved.engine;
+        if (saved.body < out.body - kWorse) out.body = saved.body;
+        if (saved.tank < out.tank - kWorse) out.tank = saved.tank;
         out.windows |= saved.windows;
         out.tyres |= saved.tyres;
         out.doors |= saved.doors;
@@ -40,7 +42,7 @@ inline Condition restore(const Condition& now, const Condition& saved, Keep keep
 }
 
 inline bool differs(const Condition& a, const Condition& b) {
-    return std::fabs(a.engine - b.engine) > 1 || std::fabs(a.body - b.body) > 1 || std::fabs(a.tank - b.tank) > 1 ||
+    return std::fabs(a.engine - b.engine) > kWorse || std::fabs(a.body - b.body) > kWorse || std::fabs(a.tank - b.tank) > kWorse ||
            std::fabs(a.fuel - b.fuel) > 0.2f || a.destroyed != b.destroyed || a.windows != b.windows ||
            a.tyres != b.tyres || a.doors != b.doors;
 }
@@ -150,16 +152,15 @@ void each_item(const uint8_t* table, Each each) {
     }
 }
 
-// The player's cash stacks. The game may hold more of them than it counts (`shown`), so a charge is told by the
-// count and undone on the stacks that went down by it.
+// The player's cash: several stacks in the inventory. (The game's own count function answered 0 for it.)
 struct Purse {
-    static constexpr int kMost = 8;
+    static constexpr int kMost = 64;
     uint8_t* item[kMost] = {};
     long long count[kMost] = {};
     int n = 0;
     long long total = 0;  // of all the stacks
-    int shown = 0;        // the game's own count
-    bool ok = false;
+    int inventory = 0;    // whose: another character's is not a charge
+    bool ok = false;      // all the stacks were read
 };
 
 inline void write_count(uint8_t* item, long long value) {

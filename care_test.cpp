@@ -5,32 +5,32 @@
 #include "care.h"
 
 int main() {
-    const Condition saved{400, 500, 900, 12.0f, false};
-    const Condition fresh{1000, 1000, 1000, 60.0f, false};
+    const Condition saved{0.4f, 0.95f, 0.9f, 12.0f, false};
+    const Condition fresh{1, 1, 1, 60.0f, false};
     const Keep both{};
 
     // Delivered or loaded as new: damage and fuel come back.
     Condition c = restore(fresh, saved, both);
-    assert(c.engine == 400 && c.body == 500 && c.tank == 900 && c.fuel == 12.0f);
+    assert(c.engine == 0.4f && c.body == 0.95f && c.tank == 0.9f && c.fuel == 12.0f);
 
     // Never more than it has: a car that is worse now stays worse.
-    const Condition worse{100, 100, 100, 1.0f, false};
+    const Condition worse{0.1f, 0.1f, 0.1f, 1.0f, false};
     c = restore(worse, saved, both);
-    assert(c.engine == 100 && c.fuel == 1.0f);
+    assert(c.engine == 0.1f && c.fuel == 1.0f);
 
     // An empty tank stays empty.
-    c = restore(fresh, {400, 500, 900, 0.0f, false}, both);
+    c = restore(fresh, {0.4f, 0.5f, 0.9f, 0.0f, false}, both);
     assert(c.fuel == 0.0f);
 
     // Destroyed: it comes back as the game gives it (Scooter Bros repaired it).
     c = restore(fresh, {0, 0, 0, 5.0f, true}, both);
-    assert(c.engine == 1000 && c.fuel == 60.0f);
+    assert(c.engine == 1 && c.fuel == 60.0f);
 
     // Each half can be switched off.
     c = restore(fresh, saved, {false, true});
-    assert(c.engine == 1000 && c.fuel == 12.0f);
+    assert(c.engine == 1 && c.fuel == 12.0f);
     c = restore(fresh, saved, {true, false});
-    assert(c.engine == 400 && c.fuel == 60.0f);
+    assert(c.engine == 0.4f && c.fuel == 60.0f);
 
     // Same car driving on is not a return; a new one or a jump is.
     assert(!came_back(true, 22.0f));
@@ -54,27 +54,27 @@ int main() {
     assert(remember(cars, {5000, saved, 1, 1}, first));
     assert(!remember(cars, {6000, saved, 1, 1}, first));  // nothing new
     const Run older{2, 1200};                              // loaded a save from before the crash
-    assert(recall(cars, older, 1200, 9, 9, none)->c.engine == 1000);
+    assert(recall(cars, older, 1200, 9, 9, none)->c.engine == 1);
     const Run newer{3, 7000};
-    assert(recall(cars, newer, 7000, 9, 9, none)->c.engine == 400);
+    assert(recall(cars, newer, 7000, 9, 9, none)->c.engine == 0.4f);
     assert(recall(cars, Run{4, 10}, 10, 9, 9, none) == nullptr);  // a save from before the car was ever seen
 
     // Reload and play on: what the abandoned stretch wrote does not come back.
     assert(remember(cars, {5500, fresh, 1, 1}, older));
-    assert(recall(cars, older, 5600, 1, 1, none)->c.engine == 1000);
+    assert(recall(cars, older, 5600, 1, 1, none)->c.engine == 1);
 
     // Two alike: each car's reference finds its own, and a twin still out there is not borrowed from.
     std::vector<Entry> twins;
     remember(twins, {100, saved, 1, 1}, first);
     remember(twins, {200, fresh, 2, 2}, first);
-    assert(recall(twins, first, 300, 1, 1, none)->c.engine == 400);
-    assert(recall(twins, first, 300, 3, 3, [](const Entry& e) { return e.ref_a == 2; })->c.engine == 400);
+    assert(recall(twins, first, 300, 1, 1, none)->c.engine == 0.4f);
+    assert(recall(twins, first, 300, 3, 3, [](const Entry& e) { return e.ref_a == 2; })->c.engine == 0.4f);
     assert(recall(twins, first, 300, 3, 3, [](const Entry&) { return true; }) == nullptr);
 
     // The history stays short and keeps its oldest and newest.
     std::vector<Entry> long_drive;
     for (int i = 0; i < 500; ++i) {
-        remember(long_drive, {i * 100, {1000, 1000, 1000, 500.0f - i, false}, 1, 1}, first, 50);
+        remember(long_drive, {i * 100, {1, 1, 1, 500.0f - i, false}, 1, 1}, first, 50);
     }
     assert(long_drive.size() == 50 && long_drive.front().when == 0 && long_drive.back().when == 49900);
 

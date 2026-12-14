@@ -66,7 +66,7 @@ void save() {
     if (fopen_s(&f, next.c_str(), "w") != 0 || !f) return;
     for (const auto& [model, history] : g_saved) {
         for (const Entry& e : history) {
-            std::fprintf(f, "%u %lld %.1f %.1f %.1f %.3f %d %u %u %u %llu %llu\n", model, e.when, e.c.engine, e.c.body, e.c.tank, e.c.fuel, e.c.destroyed ? 1 : 0,
+            std::fprintf(f, "%u %lld %.4f %.4f %.4f %.3f %d %u %u %u %llu %llu\n", model, e.when, e.c.engine, e.c.body, e.c.tank, e.c.fuel, e.c.destroyed ? 1 : 0,
                          e.c.windows, e.c.tyres, e.c.doors, e.ref_a, e.ref_b);
         }
     }
@@ -197,21 +197,19 @@ void script() {
         }
         if (cash.ok && !purse_told) {
             purse_told = true;
-            say("cash: the game counts %d; %d stacks hold %lld", cash.shown, cash.n, cash.total);
+            say("cash: %d stacks hold %lld", cash.n, cash.total);
         }
-        if (cash.ok && purse.ok && cash.shown != purse.shown) {
+        if (cash.ok && purse.ok && cash.inventory == purse.inventory && cash.total != purse.total) {
             const bool on_phone = phone_at != 0 && now - phone_at < 15000;
-            const long long charged = static_cast<long long>(purse.shown) - cash.shown;
-            const long long moved = purse.total - cash.total;
-            say("cash %d -> %d (%s), stacks moved %lld", purse.shown, cash.shown, on_phone ? "phone out" : "no phone", moved);
-            // Only when the stacks read here are the ones that paid.
-            const long long back = on_phone && moved == charged ? refund(charged, g_price) : 0;
+            const long long charged = purse.total - cash.total;
+            say("cash %lld -> %lld (%s)", purse.total, cash.total, on_phone ? "phone out" : "no phone");
+            const long long back = on_phone ? refund(charged, g_price) : 0;
             if (back > 0) {
                 refunded_to = give_back(purse, cash, back);
                 cash = read_purse(ped);
                 refunded += back;
                 refunded_at = now;
-                say("delivery: charged %lld, trip %d, gave back %lld; cash now %d", charged, g_price, back, cash.shown);
+                say("delivery: charged %lld, trip %d, gave back %lld; cash now %lld", charged, g_price, back, cash.total);
                 char note[96];
                 std::snprintf(note, sizeof note, "Delivery: $%d for the trip ($%lld returned)", g_price, back);
                 showNotification(note);
@@ -267,14 +265,14 @@ void script() {
             if (!same) {
                 shot.clear();
                 report_at = 0;
-            } else if (!report_at && !shot.empty() && seen.body < body_before - 5) {
+            } else if (!report_at && !shot.empty() && seen.body < body_before - 0.01f) {
                 crash_from = shot;
                 crash_body = body_before;
                 report_at = now + 2000;
             }
             if (report_at && now >= report_at) {
                 probe::report(g_dir + "vehicle-care-probe.txt", crash_from, probe::take_shot(car), crash_body, seen.body);
-                say("crash recorded (body %.0f -> %.0f)", crash_body, seen.body);
+                say("crash recorded (body %.2f -> %.2f)", crash_body, seen.body);
                 report_at = 0;
                 ++reports;
             }
@@ -286,7 +284,7 @@ void script() {
         last_at = at;
 
         if (back) {
-            say("car %u ref %llx:%llx: engine %.0f body %.0f fuel %.1f of %.0f", key, car.a, car.b, seen.engine, seen.body,
+            say("car %u ref %llx:%llx: engine %.2f body %.2f fuel %.1f of %.0f", key, car.a, car.b, seen.engine, seen.body,
                 seen.fuel, capacity);
             holding_until = 0;
             const auto found = g_saved.find(key);
@@ -303,8 +301,8 @@ void script() {
                 held = had->c;
                 // Held for a few seconds: a delivery may repair the car after it has appeared.
                 holding_until = now + 5000;
-                say("had ref %llx:%llx engine %.0f body %.0f tank %.0f fuel %.1f glass %u tyres %u doors %u; comes as engine "
-                    "%.0f body %.0f tank %.0f fuel %.1f glass %u tyres %u doors %u",
+                say("had ref %llx:%llx engine %.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u; comes as engine "
+                    "%.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u",
                     had->ref_a, had->ref_b, held.engine, held.body, held.tank, held.fuel, held.windows, held.tyres, held.doors,
                     seen.engine, seen.body, seen.tank, seen.fuel, seen.windows, seen.tyres, seen.doors);
                 // A wreck comes back repaired, and that repair is paid for in full.
@@ -321,7 +319,7 @@ void script() {
             const Condition want = restore(seen, held, g_keep);
             if (differs(want, seen)) {
                 give(car, want, seen, capacity);
-                say("given back: engine %.0f body %.0f tank %.0f fuel %.1f glass %u tyres %u doors %u", want.engine, want.body,
+                say("given back: engine %.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u", want.engine, want.body,
                     want.tank, want.fuel, want.windows, want.tyres, want.doors);
             }
             seen = want;

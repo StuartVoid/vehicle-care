@@ -107,7 +107,7 @@ inline Shot take_shot(Entity car) {
 inline void report(const std::string& path, const Shot& before, const Shot& after, float body_before, float body_after) {
     FILE* f = nullptr;
     if (fopen_s(&f, path.c_str(), "a") != 0 || !f) return;
-    std::fprintf(f, "== crash: body %.0f -> %.0f\n", body_before, body_after);
+    std::fprintf(f, "== crash: body %.2f -> %.2f\n", body_before, body_after);
     for (const auto& [name, now] : after) {
         const auto was = before.find(name);
         if (was == before.end() || was->second.size() != now.size()) {

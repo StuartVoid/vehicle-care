@@ -2,8 +2,8 @@
 //
 // Story money is an inventory item (currency_cash) and no script function changes it, so its count is written in the
 // game's memory. Addresses and layout are of Xbox Series build 1.0.2.1, read out of the game's own count function
-// (the handler of _INVENTORY_GET_INVENTORY_ITEM_COUNT_WITH_ITEMID). A charge is undone only when what is read here
-// moved by as much as that function's answer did.
+// (the handler of _INVENTORY_GET_INVENTORY_ITEM_COUNT_WITH_ITEMID). That function answers 0 for cash, so the
+// stacks are read and added up here.
 #pragma once
 #include <windows.h>
 
@@ -30,7 +30,11 @@ inline bool walk_purse(int inventory, Purse* out) {
                 if (table) {
                     each_item(table, [out](uint8_t* item) {
                         const uint8_t* info = *reinterpret_cast<uint8_t**>(item + 0x38);
-                        if (!info || *reinterpret_cast<const uint32_t*>(info + 8) != kCash || out->n >= Purse::kMost) return;
+                        if (!info || *reinterpret_cast<const uint32_t*>(info + 8) != kCash) return;
+                        if (out->n >= Purse::kMost) {
+                            out->ok = false;  // more than can be followed
+                            return;
+                        }
                         out->item[out->n] = item;
                         out->count[out->n] = *reinterpret_cast<long long*>(item + 0x18);
                         out->total += out->count[out->n];
@@ -52,8 +56,8 @@ inline bool walk_purse(int inventory, Purse* out) {
 inline Purse read_purse(Ped ped) {
     Purse purse;
     if (getGameVersion() != kBuild) return purse;
-    const int inventory = INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED(ped);
-    purse.shown = INVENTORY::_INVENTORY_GET_INVENTORY_ITEM_COUNT_WITH_ITEMID(inventory, kCash, TRUE);
-    purse.ok = walk_purse(inventory, &purse) && purse.n > 0;
+    purse.inventory = INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED(ped);
+    purse.ok = true;
+    purse.ok = walk_purse(purse.inventory, &purse) && purse.ok && purse.n > 0;
     return purse;
 }
