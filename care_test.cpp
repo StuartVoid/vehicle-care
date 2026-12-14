@@ -103,6 +103,10 @@ int main() {
     each_item(table, [&](uint8_t* item) { found.push_back(item); });
     assert(found.size() == 3 && found[0] == items[0] && found[1] == items[1] && found[2] == items[2]);
 
+    // Pouring needs the car in front.
+    assert(facing(0, 0, 2) && !facing(0, 0, -2) && !facing(0, 2, 0));
+    assert(facing(90, -2, 0) && facing(180, 0, -2) && facing(270, 2, 0.5f));
+
     std::puts("care_test: ok");
     return 0;
 }

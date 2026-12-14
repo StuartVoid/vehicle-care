@@ -18,6 +18,7 @@
 #include "main.h"
 #include "money.h"
 #include "natives.h"
+#include "probe.h"
 
 namespace {
 
@@ -32,6 +33,7 @@ std::string g_dir;
 Keep g_keep;
 int g_price = 100;  // a delivery's trip; below 0 the game's charge stands
 bool g_gas_can = true;
+bool g_record = true;  // the dent and registered-vehicle recordings (probe.h)
 std::map<Key, std::vector<Entry>> g_saved;
 
 void say(const char* format, ...) {
@@ -113,6 +115,7 @@ void script() {
     g_keep = {setting("keep_damage", 1) != 0, setting("keep_fuel", 1) != 0};
     g_price = setting("delivery_price", 100);
     g_gas_can = setting("gas_can", 1) != 0;
+    g_record = setting("record", 1) != 0 && getGameVersion() == kBuild;
     load();
     say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, delivery price %d, gas can %d", g_saved.size(),
         g_keep.damage, g_keep.fuel, g_price, g_gas_can);
@@ -136,7 +139,14 @@ void script() {
     uint64_t weapon = 0;
     int pouring = 0;
     float level_before = 0;
-    bool poured = false, game_pours = false;
+    bool poured = false, game_pours = false, shoots = false;
+
+    std::set<uint64_t> driven;  // model keys, for the search
+    bool searched = false;
+    probe::Shot shot, crash_from;
+    float body_before = 0, crash_body = 0;
+    ULONGLONG report_at = 0;
+    int reports = 0, ticks = 0;
 
     for (;;) {
         WAIT(250);
@@ -202,6 +212,13 @@ void script() {
 
         const bool inside = PED::IS_PED_IN_ANY_VEHICLE(ped, FALSE, FALSE, FALSE) != 0;
 
+        // ---- With the delivery app (any phone use) out: find where the game keeps the cars driven.
+        if (g_record && !searched && driven.size() >= 2 && phone_at == now) {
+            searched = true;
+            say("searching memory for %zu cars driven", driven.size());
+            probe::search(g_dir + "vehicle-care-probe.txt", driven);
+        }
+
         // ---- The weapon in hand, for the gas can.
         uint64_t held_weapon[4] = {};  // room for more than the hash, should the game write it
         WEAPON::GET_CURRENT_PED_WEAPON(ped, reinterpret_cast<Any>(held_weapon), 0, TRUE);
@@ -229,6 +246,27 @@ void script() {
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         const float moved = std::hypot(at.x - last_at.x, at.y - last_at.y);
         const bool same = car == last;
+        if (inside) driven.insert(vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, car));  // GET_ENTITY_MODEL, whole
+
+        // ---- What a crash changes in the game's records of this car.
+        if (g_record && reports < 12) {
+            if (!same) {
+                shot.clear();
+                report_at = 0;
+            } else if (!report_at && !shot.empty() && seen.body < body_before - 5) {
+                crash_from = shot;
+                crash_body = body_before;
+                report_at = now + 2000;
+            }
+            if (report_at && now >= report_at) {
+                probe::report(g_dir + "vehicle-care-probe.txt", crash_from, probe::take_shot(car), crash_body, seen.body);
+                say("crash recorded (body %.0f -> %.0f)", crash_body, seen.body);
+                report_at = 0;
+                ++reports;
+            }
+            if (!report_at && (!same || ++ticks % 4 == 0)) shot = probe::take_shot(car);
+            body_before = seen.body;
+        }
         const bool back = came_back(same, moved);
         last = car;
         last_at = at;
@@ -278,8 +316,14 @@ void script() {
         VhPad pad{};
         const bool trigger = (getPadState(&pad) && pad.rightTrigger > 128) || (GetAsyncKeyState(VK_LBUTTON) & 0x8000);
         const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
-        const bool at_the_car = !inside && std::hypot(me.x - at.x, me.y - at.y) < 4.0f;
-        const bool pour = g_gas_can && static_cast<Hash>(weapon) == kGasCan && trigger && at_the_car;
+        const bool at_the_car = !inside && std::hypot(me.x - at.x, me.y - at.y) < 4.0f &&
+                                facing(ENTITY::GET_ENTITY_HEADING(ped), at.x - me.x, at.y - me.y);
+        const bool can_out = g_gas_can && static_cast<Hash>(weapon) == kGasCan && trigger && at_the_car;
+        // The pouring is the game's own animation. Once it is known to show as shooting, fill only while it plays.
+        const bool shooting = can_out && PED::IS_PED_SHOOTING(ped) != 0;
+        if (shooting && !shoots) say("gas can: pouring shows as shooting");
+        shoots = shoots || shooting;
+        const bool pour = can_out && (shooting || !shoots);
         if (pouring && same && !poured && !game_pours && seen.fuel > level_before + 0.2f) {
             game_pours = true;
             say("gas can: the game fills the tank itself");

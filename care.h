@@ -48,6 +48,12 @@ inline bool differs(const Condition& a, const Condition& b) {
 // drive between two looks (a quarter of a second), which is a delivery moving it.
 inline bool came_back(bool same_car, float moved_metres) { return !same_car || moved_metres > 50.0f; }
 
+// Whether someone with this heading (degrees, 0 is +y, turning left) faces a point (dx, dy) away, within 60 degrees.
+inline bool facing(float heading, float dx, float dy) {
+    const float h = heading * 3.14159265f / 180.0f;
+    return -std::sin(h) * dx + std::cos(h) * dy > 0.5f * std::hypot(dx, dy);
+}
+
 // ---- History --------------------------------------------------------------
 // One car (model and colours) keeps its conditions over the game's clock, so that an older save gets the condition
 // of its own time. A "run" is one stretch of play between two loads.

@@ -24,7 +24,9 @@ nothing is held: damage, gas stations and body shops work as usual.
   does not read as the game counts it, charges are left as they are.
 - Loading an older save and playing on replaces what was recorded after it, so a newer save loaded afterwards may
   get the older branch's condition.
-- The gas can does not run down.
+- While a `record` setting is 1, what a crash changes in the game's records of the car, and where in memory the cars
+  you drove are listed (searched once, with the phone out), are written to `vehicle-care-probe.txt`. This is for
+  working out how to keep dents and how to read the delivery app's registered vehicles; neither works yet.
 
 ## Install
 
