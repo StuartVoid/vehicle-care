@@ -122,6 +122,22 @@ int main() {
     take(after, 1000, stacks[1]);
     assert(held(1) == 0 && held(0) == 8900);
 
+    // Health is set by trial: the game scales the damage handed to it (engine gone at a fifth, body about 1.17).
+    for (const float scale : {0.2f, 1.17f, 1.0f}) {
+        for (const float want : {0.97f, 0.73f, 0.2f}) {
+            float given = 0, seen = 1;
+            for (int i = 0; i < 3; ++i) {
+                given = next_damage(given, want, seen);
+                seen = std::max(0.0f, 1 - given / scale);
+                assert(seen >= want - kWorse);  // never worse than wanted on the way there
+            }
+            assert(std::fabs(seen - want) <= 0.01f);
+        }
+    }
+    assert(next_damage(0.1f, 0.5f, 1.0f) == 0.2f);   // nothing happened: more
+    assert(next_damage(0.4f, 0.5f, 0.0f) == 0.2f);   // destroyed: less
+    assert(next_damage(0.05f, 1.0f, 0.75f) == 0.0f);  // wanted whole again
+
     // Pouring needs the car in front.
     assert(facing(0, 0, 2) && !facing(0, 0, -2) && !facing(0, 2, 0));
     assert(facing(90, -2, 0) && facing(180, 0, -2) && facing(270, 2, 0.5f));

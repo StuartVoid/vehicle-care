@@ -31,7 +31,7 @@ std::string g_dir;
 Keep g_keep;
 int g_price = 100;  // a delivery's trip; below 0 the game's charge stands
 bool g_gas_can = true;
-bool g_record = true;  // the dent and registered-vehicle recordings (probe.h)
+bool g_record = false;  // the dent and registered-vehicle recordings (probe.h)
 std::map<Hash, std::vector<Entry>> g_saved;  // by model
 
 void say(const char* format, ...) {
@@ -95,11 +95,18 @@ Condition look_at(Vehicle car, float level) {
     return c;
 }
 
-void give(Vehicle car, const Condition& want, const Condition& seen, float capacity) {
-    if (want.engine != seen.engine) VEHICLE::SET_VEHICLE_ENGINE_HEALTH(car, want.engine);
-    if (want.body != seen.body) VEHICLE::SET_VEHICLE_BODY_HEALTH(car, want.body);
-    if (want.tank != seen.tank) VEHICLE::SET_VEHICLE_PETROL_TANK_HEALTH(car, want.tank);
-    if (want.fuel != seen.fuel) vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, want.fuel / capacity);
+// `arrived` is the car as it came back: only what was better then than wanted is touched. `damage` holds what was last
+// handed to the engine, body and tank setters.
+void give(Vehicle car, const Condition& want, const Condition& seen, const Condition& arrived, float (&damage)[3], float capacity) {
+    const auto health = [&](float wanted, float now, float came, float& given, auto set) {
+        if (wanted >= came || std::fabs(wanted - now) <= 0.01f) return;
+        given = next_damage(given, wanted, now);
+        set(1 - given);
+    };
+    health(want.engine, seen.engine, arrived.engine, damage[0], [&](float v) { VEHICLE::SET_VEHICLE_ENGINE_HEALTH(car, v); });
+    health(want.body, seen.body, arrived.body, damage[1], [&](float v) { VEHICLE::SET_VEHICLE_BODY_HEALTH(car, v); });
+    health(want.tank, seen.tank, arrived.tank, damage[2], [&](float v) { VEHICLE::SET_VEHICLE_PETROL_TANK_HEALTH(car, v); });
+    if (std::fabs(want.fuel - seen.fuel) > 0.2f) vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, want.fuel / capacity);
     for (int i = 0; i < 8; ++i) {
         const unsigned bit = 1u << i;
         if (want.windows & ~seen.windows & bit) VEHICLE::REMOVE_VEHICLE_WINDOW(car, i);
@@ -112,7 +119,7 @@ void script() {
     g_keep = {setting("keep_damage", 1) != 0, setting("keep_fuel", 1) != 0};
     g_price = setting("delivery_price", 100);
     g_gas_can = setting("gas_can", 1) != 0;
-    g_record = setting("record", 1) != 0 && getGameVersion() == kBuild;
+    g_record = setting("record", 0) != 0 && getGameVersion() == kBuild;
     load();
     say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, delivery price %d, gas can %d", g_saved.size(),
         g_keep.damage, g_keep.fuel, g_price, g_gas_can);
@@ -124,8 +131,9 @@ void script() {
 
     Vehicle last{};
     Vector3 last_at{};
-    Condition held{};
-    ULONGLONG holding_until = 0, save_at = 0;
+    Condition held{}, arrived{}, wanted{};
+    float damage[3] = {};
+    ULONGLONG holding_until = 0, try_at = 0, save_at = 0;
     bool dirty = false;
 
     Purse purse;
@@ -301,6 +309,10 @@ void script() {
                 held = had->c;
                 // Held for a few seconds: a delivery may repair the car after it has appeared.
                 holding_until = now + 5000;
+                arrived = seen;
+                wanted = restore(seen, held, g_keep);
+                damage[0] = damage[1] = damage[2] = 0;
+                try_at = 0;
                 say("had ref %llx:%llx engine %.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u; comes as engine "
                     "%.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u",
                     had->ref_a, had->ref_b, held.engine, held.body, held.tank, held.fuel, held.windows, held.tyres, held.doors,
@@ -316,13 +328,15 @@ void script() {
         }
 
         if (now < holding_until) {
-            const Condition want = restore(seen, held, g_keep);
-            if (differs(want, seen)) {
-                give(car, want, seen, capacity);
-                say("given back: engine %.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u", want.engine, want.body,
-                    want.tank, want.fuel, want.windows, want.tyres, want.doors);
+            // Half a second apart: a setter takes effect after the frame it is called in.
+            if (now >= try_at && differs(wanted, seen)) {
+                give(car, wanted, seen, arrived, damage, capacity);
+                try_at = now + 500;
+                say("giving back: engine %.2f (now %.2f) body %.2f (now %.2f) tank %.2f (now %.2f) fuel %.1f glass %u tyres %u "
+                    "doors %u", wanted.engine, seen.engine, wanted.body, seen.body, wanted.tank, seen.tank, wanted.fuel,
+                    wanted.windows, wanted.tyres, wanted.doors);
             }
-            seen = want;
+            seen = wanted;
         }
 
         // ---- The gas can: only fills what the game's own has not filled.

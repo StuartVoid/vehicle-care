@@ -47,6 +47,18 @@ inline bool differs(const Condition& a, const Condition& b) {
            a.tyres != b.tyres || a.doors != b.doors;
 }
 
+// The game scales what a health setter is given (the engine reads 0 from a fifth of the damage), and not by the
+// same factor for every part. So: set, look, correct. `given` is the damage last handed to the setter, which gets
+// 1 - the damage returned here.
+inline float next_damage(float given, float want, float seen) {
+    const float wanted = 1 - want, got = 1 - seen;
+    if (wanted <= 0) return 0;
+    if (given <= 0) return wanted * 0.2f;  // a small first try: overshooting destroys the part
+    if (got <= kWorse) return std::min(1.0f, given * 2);
+    if (seen <= 0) return given / 2;
+    return std::min(1.0f, given * wanted / got);
+}
+
 // Whether the car is to be treated as come back to: another one than last time, or moved further than it can
 // drive between two looks (a quarter of a second), which is a delivery moving it.
 inline bool came_back(bool same_car, float moved_metres) { return !same_car || moved_metres > 50.0f; }
