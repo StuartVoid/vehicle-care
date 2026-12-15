@@ -119,16 +119,28 @@ struct Entry {
     std::shared_ptr<const std::vector<uint8_t>> dent;  // the car's dent (see dents.h); null: none
 };
 
+// The same shape, give or take 2 cm: a standing car's points wander a little, and each wander must not count as a new shape.
 inline bool same_dent(const std::shared_ptr<const std::vector<uint8_t>>& a, const std::shared_ptr<const std::vector<uint8_t>>& b) {
-    return a == b || (a && b && *a == *b);
+    if (a == b) return true;
+    if (!a || !b || a->size() != b->size() || a->size() % 4) return false;
+    for (size_t i = 0; i < a->size(); i += 4) {
+        float x, y;
+        std::memcpy(&x, a->data() + i, 4);
+        std::memcpy(&y, b->data() + i, 4);
+        if (std::fabs(x - y) > 0.02f) return false;
+    }
+    return true;
 }
 
-// A dent is 13 KB: only the newest few of a model's entries keep theirs. ponytail: an older save gets the damage but
-// no dent; a longer reach would need a bigger file.
+// A dent is 50 KB: only the newest few different ones of a model are kept (entries with the same one share it).
+// ponytail: an older save gets the damage but no dent; a longer reach would need a bigger file.
 inline void trim_dents(std::vector<Entry>& all, size_t keep = 6) {
-    size_t n = 0;
+    std::vector<const std::vector<uint8_t>*> kept;
     for (auto e = all.rbegin(); e != all.rend(); ++e) {
-        if (e->dent && ++n > keep) e->dent.reset();
+        if (!e->dent) continue;
+        if (std::find(kept.begin(), kept.end(), e->dent.get()) != kept.end()) continue;
+        if (kept.size() < keep) kept.push_back(e->dent.get());
+        else e->dent.reset();
     }
 }
 
@@ -163,6 +175,15 @@ const Entry* recall(const std::vector<Entry>& all, Run run, long long now, uint6
 // that newer save is loaded again; keeping every branch apart would need the game to say which save this is.
 inline bool remember(std::vector<Entry>& all, Entry e, Run run, size_t cap = 200) {
     e.run = run.id;
+    if (e.dent) {  // one copy for the entries that hold the same shape
+        int looked = 0;
+        for (auto o = all.rbegin(); o != all.rend() && looked < 30; ++o, ++looked) {
+            if (o->dent && same_dent(o->dent, e.dent)) {
+                e.dent = o->dent;
+                break;
+            }
+        }
+    }
     const size_t before = all.size();
     all.erase(std::remove_if(all.begin(), all.end(),
                              [&](const Entry& o) { return o.run != run.id && o.when > run.from + kSlack && o.when <= e.when; }),

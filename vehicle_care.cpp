@@ -5,6 +5,7 @@
 // The rules are in care.h, the cash in money.h. Settings are in mods\vehicle-care.ini; what it did is in mods\vehicle-care.log.
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include "apphook.h"
 #include "care.h"
 #include "dents.h"
+#include "shape.h"
 #include "main.h"
 #include "money.h"
 #include "natives.h"
@@ -68,41 +70,65 @@ void load() {
     std::fclose(f);
 }
 
-// The dents, beside the conditions: one record per entry that has one, found again by model, time and car.
-// u64 model, i64 when, u64 ref_a, u64 ref_b, u32 size, bytes.
+// The shapes, beside the conditions: each different shape once, then one record per entry that has one, found again by
+// model, time and car. "VCS2", u32 shapes {u32 size, bytes}, then {u64 model, i64 when, u64 ref_a, u64 ref_b, u32 shape}.
+constexpr uint32_t kShapeFile = 0x32534356;
+
 void load_dents() {
     FILE* f = nullptr;
-    if (fopen_s(&f, (g_dir + "vehicle-care-dents.bin").c_str(), "rb") != 0 || !f) return;
-    uint64_t model, a, b;
-    long long when;
-    uint32_t size;
-    while (std::fread(&model, 8, 1, f) == 1 && std::fread(&when, 8, 1, f) == 1 && std::fread(&a, 8, 1, f) == 1 &&
-           std::fread(&b, 8, 1, f) == 1 && std::fread(&size, 4, 1, f) == 1 && size && size <= dents::kMostPoints * 16 * dents::kArrays) {
-        auto dent = std::make_shared<dents::Dent>(size);
-        if (std::fread(dent->data(), 1, size, f) != size) break;
-        const auto found = g_saved.find(model);
-        if (found == g_saved.end()) continue;
-        for (Entry& e : found->second) {
-            if (e.when == when && e.ref_a == a && e.ref_b == b) e.dent = dent;
+    if (fopen_s(&f, (g_dir + "vehicle-care-shape.bin").c_str(), "rb") != 0 || !f) return;
+    uint32_t magic = 0, count = 0;
+    std::vector<std::shared_ptr<const dents::Dent>> shapes;
+    if (std::fread(&magic, 4, 1, f) == 1 && magic == kShapeFile && std::fread(&count, 4, 1, f) == 1 && count < 1000) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t size = 0;
+            if (std::fread(&size, 4, 1, f) != 1 || !size || size > 0x200000) break;
+            auto shape = std::make_shared<dents::Dent>(size);
+            if (std::fread(shape->data(), 1, size, f) != size) break;
+            shapes.push_back(std::move(shape));
+        }
+        uint64_t model, a, b;
+        long long when;
+        uint32_t id;
+        while (shapes.size() == count && std::fread(&model, 8, 1, f) == 1 && std::fread(&when, 8, 1, f) == 1 &&
+               std::fread(&a, 8, 1, f) == 1 && std::fread(&b, 8, 1, f) == 1 && std::fread(&id, 4, 1, f) == 1 && id < count) {
+            const auto found = g_saved.find(model);
+            if (found == g_saved.end()) continue;
+            for (Entry& e : found->second) {
+                if (e.when == when && e.ref_a == a && e.ref_b == b) e.dent = shapes[id];
+            }
         }
     }
     std::fclose(f);
 }
 
 void save_dents() {
-    const std::string path = g_dir + "vehicle-care-dents.bin", next = path + ".new";
+    const std::string path = g_dir + "vehicle-care-shape.bin", next = path + ".new";
+    std::vector<const dents::Dent*> shapes;  // each different one, as the entries share them
+    for (const auto& [model, history] : g_saved) {
+        for (const Entry& e : history) {
+            if (e.dent && std::find(shapes.begin(), shapes.end(), e.dent.get()) == shapes.end()) shapes.push_back(e.dent.get());
+        }
+    }
     FILE* f = nullptr;
     if (fopen_s(&f, next.c_str(), "wb") != 0 || !f) return;
+    const uint32_t count = static_cast<uint32_t>(shapes.size());
+    std::fwrite(&kShapeFile, 4, 1, f);
+    std::fwrite(&count, 4, 1, f);
+    for (const dents::Dent* shape : shapes) {
+        const uint32_t size = static_cast<uint32_t>(shape->size());
+        std::fwrite(&size, 4, 1, f);
+        std::fwrite(shape->data(), 1, size, f);
+    }
     for (const auto& [model, history] : g_saved) {
         for (const Entry& e : history) {
             if (!e.dent) continue;
-            const uint32_t size = static_cast<uint32_t>(e.dent->size());
+            const uint32_t id = static_cast<uint32_t>(std::find(shapes.begin(), shapes.end(), e.dent.get()) - shapes.begin());
             std::fwrite(&model, 8, 1, f);
             std::fwrite(&e.when, 8, 1, f);
             std::fwrite(&e.ref_a, 8, 1, f);
             std::fwrite(&e.ref_b, 8, 1, f);
-            std::fwrite(&size, 4, 1, f);
-            std::fwrite(e.dent->data(), 1, size, f);
+            std::fwrite(&id, 4, 1, f);
         }
     }
     std::fclose(f);
@@ -180,7 +206,13 @@ void refit_hood(Vehicle car) {
     if (!ENTITY::DOES_ENTITY_EXIST(car)) return;
     if (with_it) vh::invoke<void>(ADD_VEHICLE_PART, car, with_it);
     vh::invoke<void>(ADD_VEHICLE_PART, car, hood);
-    say("repaired: hood %d fitted again (with %d)", hood, with_it);
+    // The hood comes back ajar and swings shut: shut it at once, and keep it shut for a few frames, so a repaired car
+    // shows it closed and not slightly raised.
+    for (int frame = 0; frame < 20 && ENTITY::DOES_ENTITY_EXIST(car); ++frame) {
+        VEHICLE::SET_VEHICLE_DOOR_SHUT(car, 4, TRUE);
+        WAIT(0);
+    }
+    say("repaired: hood %d fitted again (with %d), shut", hood, with_it);
 }
 
 void script() {
@@ -210,7 +242,7 @@ void script() {
     ULONGLONG holding_until = 0, try_at = 0, save_at = 0;
     bool dirty = false;
     // The dent: what the car shows now (for the history), what is to be given back, and the pace of looking.
-    dents::DentPtr dent_seen, dent_to_give;
+    shape::ShapePtr dent_seen, dent_to_give;
     ULONGLONG dent_until = 0, dent_at = 0, dent_read_at = 0;
     const bool dents_on = getGameVersion() == kBuild && g_keep.damage;
 
@@ -359,6 +391,15 @@ void script() {
         const bool mended = !back && now >= holding_until && repaired(looked, seen);
         looked = seen;
         if (mended) refit_hood(car);
+        // F1: takes the hood off the car, as a crash does (for trying the repair).
+        static bool f1_was = false;
+        const bool f1 = (GetAsyncKeyState(VK_F1) & 0x8000) != 0;
+        if (f1 && !f1_was) {
+            VEHICLE::SET_VEHICLE_DOOR_BROKEN(car, 4, TRUE);
+            say("F1: hood taken off");
+            showNotification("Hood taken off");
+        }
+        f1_was = f1;
         if (!same) dent_seen = dent_to_give = nullptr;
         last = car;
         last_at = at;
@@ -390,7 +431,7 @@ void script() {
                 dent_to_give = dents_on ? had->dent : nullptr;
                 dent_until = now + 20000;
                 dent_at = now + 5500;  // after the damage has been given back
-                say("dent: %s", had->dent ? "one is kept for this car" : "none kept for this car");
+                say("shape: %s", had->dent ? "one is kept for this car" : "none kept for this car");
                 say("had ref %llx:%llx engine %.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u; comes as engine "
                     "%.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u",
                     had->ref_a, had->ref_b, held.engine, held.body, held.tank, held.fuel, held.windows, held.tyres, held.doors,
@@ -438,20 +479,17 @@ void script() {
         if (dent_to_give && now >= dent_at) {
             // Every half second until the car is there to be given it.
             dent_at = now + 500;
-            uint32_t count = 0;
-            bool had_block = false;
-            const dents::Gave gave = dents::give(car, *dent_to_give, &count, &had_block);
-            say("dent: %zu bytes given, %s (block %s, it holds %u points)", dent_to_give->size(),
-                gave == dents::Gave::Done ? "done" : gave == dents::Gave::Wait ? "not yet" : "failed",
-                had_block ? "was there" : "made", count);
+            std::string what;
+            const dents::Gave gave = shape::give(car, *dent_to_give, &what);
+            say("shape: %zu bytes, %s: %s", dent_to_give->size(), gave == dents::Gave::Wait ? "not yet" : "given", what.c_str());
             if (gave != dents::Gave::Wait) {
                 dent_seen = dent_to_give;
                 dent_to_give = nullptr;
             }
         } else if (dents_on && !dent_to_give && now >= dent_read_at) {
             dent_read_at = now + 500;
-            const dents::Reading r = dents::read(car);
-            if (r.known && !dents::same(dent_seen, r.dent)) dent_seen = r.dent;
+            const shape::Reading r = shape::read(car);
+            if (r.known && !same_dent(dent_seen, r.shape)) dent_seen = r.shape;
         }
         Entry now_entry{clock, seen, car.a, car.b};
         now_entry.dent = dent_seen;

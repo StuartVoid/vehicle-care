@@ -172,23 +172,35 @@ int main() {
     for (int i = 0; i < OwnCars::kMost; ++i) own.note(100 + i, 1);
     assert(own.a[0] == 100 + OwnCars::kMost - 1 && own.a[1] == 100);
 
-    // A dent alone makes a new entry; the newest few keep theirs.
+    // A dent alone makes a new entry; a wander of a centimetre does not; the newest few different ones are kept.
     {
+        const auto shape = [](float v) {
+            auto bytes = std::make_shared<std::vector<uint8_t>>(16);
+            for (int i = 0; i < 4; ++i) std::memcpy(bytes->data() + i * 4, &v, 4);
+            return std::shared_ptr<const std::vector<uint8_t>>(bytes);
+        };
         std::vector<Entry> h;
         Run r;
         Entry e{1000, Condition{}, 5, 5};
         assert(remember(h, e, r) && h.size() == 1);
-        e.dent = std::make_shared<const std::vector<uint8_t>>(16, uint8_t{1});
+        e.dent = shape(1.0f);
         assert(remember(h, e, r) && h.size() == 1 && h[0].dent);  // same minute: updated in place
         e.when = 5000;
-        assert(!remember(h, e, r));  // nothing changed
-        e.dent = std::make_shared<const std::vector<uint8_t>>(16, uint8_t{2});
+        e.dent = shape(1.01f);
+        assert(!remember(h, e, r));  // a wander: nothing changed
+        e.dent = shape(2.0f);
         assert(remember(h, e, r) && h.size() == 2);
-        for (int i = 0; i < 8; ++i) h.push_back(Entry{6000 + i, Condition{}, 5, 5, 0, h[0].dent});
+        for (int i = 0; i < 8; ++i) h.push_back(Entry{6000 + i, Condition{}, 5, 5, 0, shape(10.0f + i)});
         trim_dents(h);
         size_t kept = 0;
         for (const Entry& x : h) kept += x.dent != nullptr;
         assert(kept == 6 && h.back().dent && !h[0].dent);
+        // entries holding the same shape share it, and count once
+        std::vector<Entry> g;
+        const auto one = shape(3.0f);
+        for (int i = 0; i < 20; ++i) g.push_back(Entry{7000 + i, Condition{}, 5, 5, 0, one});
+        trim_dents(g);
+        assert(g[0].dent && g[19].dent);
     }
 
     std::puts("care_test: ok");
