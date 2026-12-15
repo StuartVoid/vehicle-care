@@ -28,6 +28,8 @@ constexpr float kWorse = 0.003f;  // a difference in health that is more than no
 // What the car should have now, given what was remembered of it.
 inline Condition restore(const Condition& now, const Condition& saved, Keep keep) {
     Condition out = now;
+    // Fuel never comes back by itself, not even with a wreck's repair.
+    if (keep.fuel && saved.fuel < out.fuel - 0.05f) out.fuel = saved.fuel;
     if (saved.destroyed) return out;
     if (keep.damage) {
         if (saved.engine < out.engine - kWorse) out.engine = saved.engine;
@@ -37,7 +39,6 @@ inline Condition restore(const Condition& now, const Condition& saved, Keep keep
         out.tyres |= saved.tyres;
         out.doors |= saved.doors;
     }
-    if (keep.fuel && saved.fuel < out.fuel - 0.05f) out.fuel = saved.fuel;
     return out;
 }
 
@@ -47,27 +48,41 @@ inline bool differs(const Condition& a, const Condition& b) {
            a.tyres != b.tyres || a.doors != b.doors;
 }
 
-// The game scales what a health setter is given (the engine reads 0 from a fifth of the damage), and not by the
-// same factor for every part. So: set, look, correct. `given` is the damage last handed to the setter, which gets
-// 1 - the damage returned here.
-inline float next_damage(float given, float want, float seen) {
+// The game bends what a health setter is given (the engine reads 0 from a fifth of the damage), not by the same
+// for every part, and not in proportion. So: set, look, correct, and never step past what has already been seen to
+// be too little or too much. The setter gets 1 - the damage returned here.
+struct Trial {
+    float given = 0, low = 0, high = 1;  // the damage last handed over; the most seen too little, the least too much
+    int waited = 0;                      // looks at a part that still read whole after `given`
+};
+
+inline float next_damage(Trial& t, float want, float seen) {
     const float wanted = 1 - want, got = 1 - seen;
-    if (wanted <= 0) return 0;
-    if (given <= 0) return wanted * 0.2f;  // a small first try: overshooting destroys the part
-    if (got <= kWorse) return std::min(1.0f, given * 2);
-    if (seen <= 0) return given / 2;
-    return std::min(1.0f, given * wanted / got);
+    if (wanted <= 0) return t.given = 0;
+    if (t.given <= 0) return t.given = wanted * 0.2f;  // a small first try: overshooting destroys the part
+    if (std::fabs(got - wanted) <= kWorse) return t.given;  // there
+    // A car just made takes a moment to take a setter: still whole is not yet "too little". Hand the same over again.
+    if (got <= kWorse && t.waited < 3) return ++t.waited, t.given;
+    t.waited = 0;
+    if (got < wanted) t.low = std::max(t.low, t.given);
+    else t.high = std::min(t.high, t.given);
+    // Once overshot, halve between the two bounds: the answer is between them however the game bends it.
+    const float next = t.high < 1 ? (t.low + t.high) / 2 : got <= kWorse ? t.given * 2 : t.given * wanted / got;
+    return t.given = std::min(1.0f, next);
 }
 
 // Whether the car is to be treated as come back to: another one than last time, or moved further than it can
 // drive between two looks (a quarter of a second), which is a delivery moving it.
 inline bool came_back(bool same_car, float moved_metres) { return !same_car || moved_metres > 50.0f; }
 
-// Whether someone with this heading (degrees, 0 is +y, turning left) faces a point (dx, dy) away, within 60 degrees.
-inline bool facing(float heading, float dx, float dy) {
-    const float h = heading * 3.14159265f / 180.0f;
-    return -std::sin(h) * dx + std::cos(h) * dy > 0.5f * std::hypot(dx, dy);
+// Whether a car was brought to the player: found far from where it was left. With no such place (not seen since
+// the load), a recent use of the phone counts.
+inline bool brought(bool left_known, float moved_metres, bool phone_lately) {
+    return left_known ? moved_metres > 50.0f : phone_lately;
 }
+
+// Under this a tank counts as empty.
+inline bool empty_tank(float fuel, float capacity) { return fuel <= capacity * 0.01f; }
 
 // ---- History --------------------------------------------------------------
 // One car (model) keeps its conditions over the game's clock, so that an older save gets the condition
@@ -139,11 +154,6 @@ inline bool remember(std::vector<Entry>& all, Entry e, Run run, size_t cap = 200
 
 // ---- Money ----------------------------------------------------------------
 
-// How much of a delivery's charge to give back so that only the trip is paid. A price below 0 leaves the game's.
-inline long long refund(long long charged, long long price) {
-    return price < 0 || charged <= price ? 0 : charged - price;
-}
-
 // The items of an inventory's table, walked as the game's own count function walks them (build 1.0.2.1): a count of
 // groups, then the groups of 0x190 bytes, each 16 marks (0x80: empty) and 16 slots of 24 bytes holding the item.
 template <class Each>
@@ -180,23 +190,6 @@ inline void write_count(uint8_t* item, long long value) {
         std::memcpy(item + 0x18, &value, sizeof value);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-}
-
-// Gives back money just taken: to the stacks it came out of, any rest to the first. Returns the first one given to.
-inline uint8_t* give_back(const Purse& before, Purse& now, long long amount) {
-    uint8_t* to = nullptr;
-    for (int i = 0; i < now.n && amount > 0; ++i) {
-        for (int j = 0; j < before.n; ++j) {
-            if (before.item[j] != now.item[i] || before.count[j] <= now.count[i]) continue;
-            const long long back = std::min(before.count[j] - now.count[i], amount);
-            now.count[i] += back;
-            amount -= back;
-            write_count(now.item[i], now.count[i]);
-            if (!to) to = now.item[i];
-        }
-    }
-    if (amount > 0 && now.n > 0) write_count(now.item[0], now.count[0] += amount);
-    return to;
 }
 
 // Takes money, from `first` (a stack the game is known to count) and then from the fullest down. Never below nothing.

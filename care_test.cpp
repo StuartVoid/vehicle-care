@@ -24,7 +24,7 @@ int main() {
 
     // Destroyed: it comes back as the game gives it (Scooter Bros repaired it).
     c = restore(fresh, {0, 0, 0, 5.0f, true}, both);
-    assert(c.engine == 1 && c.fuel == 60.0f);
+    assert(c.engine == 1 && c.fuel == 5.0f);
 
     // Each half can be switched off.
     c = restore(fresh, saved, {false, true});
@@ -78,12 +78,6 @@ int main() {
     }
     assert(long_drive.size() == 50 && long_drive.front().when == 0 && long_drive.back().when == 49900);
 
-    // Only the trip is paid; a cheaper charge and an unset price are left alone.
-    assert(refund(900, 100) == 800);
-    assert(refund(60, 100) == 0);
-    assert(refund(900, -1) == 0);
-    assert(refund(900, 0) == 900);
-
     // The item table is walked over its groups, skipping empty slots.
     uint8_t items[3][8] = {};
     std::vector<uint8_t> groups(2 * 0x190, 0x80);
@@ -103,44 +97,53 @@ int main() {
     each_item(table, [&](uint8_t* item) { found.push_back(item); });
     assert(found.size() == 3 && found[0] == items[0] && found[1] == items[1] && found[2] == items[2]);
 
-    // A charge goes back to the stacks it came out of; a later bill is taken from the same one first.
+    // A charge is taken from the named stack first, then the fullest.
     uint8_t stacks[2][0x20] = {};
     const auto held = [&](int i) {
         long long v;
         std::memcpy(&v, stacks[i] + 0x18, 8);
         return v;
     };
-    Purse before;
-    before.n = 2;
-    before.item[0] = stacks[0], before.item[1] = stacks[1];
-    before.count[0] = 9000, before.count[1] = 1000;
-    Purse after = before;
-    after.count[1] = 100;  // 900 paid out of the small stack
+    Purse purse;
+    purse.n = 2;
+    purse.item[0] = stacks[0], purse.item[1] = stacks[1];
+    purse.count[0] = 9000, purse.count[1] = 900;
     write_count(stacks[0], 9000);
-    write_count(stacks[1], 100);
-    assert(give_back(before, after, 800) == stacks[1] && held(1) == 900 && held(0) == 9000);
-    take(after, 1000, stacks[1]);
+    write_count(stacks[1], 900);
+    take(purse, 1000, stacks[1]);
     assert(held(1) == 0 && held(0) == 8900);
 
-    // Health is set by trial: the game scales the damage handed to it (engine gone at a fifth, body about 1.17).
+    // Health is set by trial: the game bends the damage handed to it (engine gone at a fifth, body about 1.17).
     for (const float scale : {0.2f, 1.17f, 1.0f}) {
         for (const float want : {0.97f, 0.73f, 0.2f}) {
-            float given = 0, seen = 1;
-            for (int i = 0; i < 3; ++i) {
-                given = next_damage(given, want, seen);
-                seen = std::max(0.0f, 1 - given / scale);
-                assert(seen >= want - kWorse);  // never worse than wanted on the way there
-            }
+            Trial trial;
+            float seen = 1;
+            for (int i = 0; i < 6; ++i) seen = std::max(0.0f, 1 - next_damage(trial, want, seen) / scale);
             assert(std::fabs(seen - want) <= 0.01f);
         }
     }
-    assert(next_damage(0.1f, 0.5f, 1.0f) == 0.2f);   // nothing happened: more
-    assert(next_damage(0.4f, 0.5f, 0.0f) == 0.2f);   // destroyed: less
-    assert(next_damage(0.05f, 1.0f, 0.75f) == 0.0f);  // wanted whole again
+    // Not in proportion, as the body was in game: proportion alone swings between 0.73 and 0.88 for ever.
+    Trial bent;
+    float body = 1;
+    for (int i = 0; i < 16; ++i) body = 1 - std::min(1.0f, std::max(0.0f, (next_damage(bent, 0.82f, body) - 0.086f) * 2.08f));
+    assert(std::fabs(body - 0.82f) <= 0.01f);
+    // A car just delivered ignores the setter for a moment: that is not "too little", and doubling on it once took an
+    // engine wanted at 0.53 down to 0.06.
+    Trial early;
+    float engine = 1, lowest = 1;
+    for (int i = 0; i < 9; ++i) {
+        const float given = next_damage(early, 0.53f, engine);
+        if (i >= 2) engine = std::max(0.0f, 1 - given * 2.5f);
+        lowest = std::min(lowest, engine);
+    }
+    assert(std::fabs(engine - 0.53f) <= 0.01f && lowest >= 0.52f);
+    Trial whole{0.05f};
+    assert(next_damage(whole, 1.0f, 0.75f) == 0.0f);  // wanted whole again
 
-    // Pouring needs the car in front.
-    assert(facing(0, 0, 2) && !facing(0, 0, -2) && !facing(0, 2, 0));
-    assert(facing(90, -2, 0) && facing(180, 0, -2) && facing(270, 2, 0.5f));
+    // Brought: far from where it was left, or unseen since the load and the phone just used.
+    assert(brought(true, 120.0f, false) && !brought(true, 3.0f, true));
+    assert(brought(false, 0.0f, true) && !brought(false, 0.0f, false));
+    assert(empty_tank(0.0f, 50) && !empty_tank(5.0f, 50));
 
     std::puts("care_test: ok");
     return 0;
