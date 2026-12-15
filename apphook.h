@@ -105,7 +105,8 @@ void answer(Call* call) {
 
 // How many of the four are hooked.
 inline int install(const uint8_t* base) {
-    if (MH_Initialize() != MH_OK) return 0;
+    const MH_STATUS started = MH_Initialize();  // the tag watcher may have started it already
+    if (started != MH_OK && started != MH_ERROR_ALREADY_INITIALIZED) return 0;
     script_name = reinterpret_cast<Handler>(find(base, 0xA3D9B69F43D36D80ull));
     void (*const hooks[])(Call*) = {&answer<0>, &answer<1>, &answer<2>, &answer<3>};
     int hooked = 0;
