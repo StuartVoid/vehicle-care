@@ -27,6 +27,14 @@ constexpr uint64_t GET_PETROL_CAPACITY_AND_LEVEL = 0x9D3825FF88C2ACF0ull;
 constexpr uint64_t SET_PETROL_LEVEL_FRACTION = 0x27AF2B2CB362AC7Bull;
 // Model keys are 64-bit in this game, and the SDK's GET_ENTITY_MODEL keeps only the lower half.
 constexpr uint64_t GET_ENTITY_MODEL_KEY = 0x6DEF2C9A2589560Cull;
+// The parts fitted to a car, as a mod shop handles them: what is in a slot, take it off, put one on.
+constexpr uint64_t GET_VEHICLE_PART_IN_SLOT = 0x5F92584040AFFA8Bull;
+constexpr uint64_t REMOVE_VEHICLE_PART = 0xBAF45734DD937C4Eull;
+constexpr uint64_t ADD_VEHICLE_PART = 0xF8D9720AB9633C40ull;
+constexpr int kHoodSlot = 1704829083;
+constexpr int kWithHoodSlot = -1392199551;
+// How long the hood stays off: long enough for the game to notice. 1000 worked in game, 0 did not.
+constexpr int kHoodOffMs = 100;
 constexpr int kOwnCar = 97028177;  // a tag the delivery app reads on the player's own cars
 
 std::string g_dir;
@@ -119,9 +127,24 @@ void give(Vehicle car, const Condition& want, const Condition& seen, const Condi
     }
 }
 
+// The game's repair leaves a hood that came off undrawn. Taking off the hood the car has and, a moment later, putting
+// the same one back, as a mod shop does when another one is looked at, draws it. In one go nothing is drawn.
+void refit_hood(Vehicle car) {
+    const int hood = vh::invoke<int>(GET_VEHICLE_PART_IN_SLOT, car, kHoodSlot);
+    if (!hood) return say("repaired: no hood in its slot");
+    const int with_it = vh::invoke<int>(GET_VEHICLE_PART_IN_SLOT, car, kWithHoodSlot);  // comes off along with the hood
+    vh::invoke<void>(REMOVE_VEHICLE_PART, car, hood);
+    WAIT(kHoodOffMs);
+    if (!ENTITY::DOES_ENTITY_EXIST(car)) return;
+    if (with_it) vh::invoke<void>(ADD_VEHICLE_PART, car, with_it);
+    vh::invoke<void>(ADD_VEHICLE_PART, car, hood);
+    say("repaired: hood %d fitted again (with %d)", hood, with_it);
+}
+
 void script() {
     g_keep = {setting("keep_damage", 1) != 0, setting("keep_fuel", 1) != 0};
     g_refuel_price = setting("refuel_price", 20);
+    const bool find_parked = setting("find_parked", 0) != 0;
     g_record = setting("record", 0) != 0 && getGameVersion() == kBuild;
     load();
     say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, refuel price %d",
@@ -139,7 +162,7 @@ void script() {
 
     Vehicle last{};
     Vector3 last_at{};
-    Condition held{}, arrived{}, wanted{};
+    Condition held{}, arrived{}, wanted{}, looked{};  // looked: the car as it was a look ago
     Trial damage[3];
     ULONGLONG holding_until = 0, try_at = 0, save_at = 0;
     bool dirty = false;
@@ -158,7 +181,7 @@ void script() {
     int reports = 0, ticks = 0;
 
     for (;;) {
-        WAIT(250);
+        WAIT(100);  // short, so a repaired car is seen at once
         const ULONGLONG now = GetTickCount64();
         if (dirty && now >= save_at) {
             save();
@@ -199,6 +222,7 @@ void script() {
         } else {
             phone_since = 0;
         }
+        apphook::phone = phone_at != 0 && now - phone_at < 3000;
         const bool inside = PED::IS_PED_IN_ANY_VEHICLE(ped, FALSE, FALSE, FALSE) != 0;
 
         // ---- Find where the game keeps the registered cars: once in play, and with the delivery app (any phone use) out.
@@ -224,7 +248,9 @@ void script() {
             const bool no_car = !car.valid() || !ENTITY::DOES_ENTITY_EXIST(car);
             if (now < holding_until && last.valid() && ENTITY::DOES_ENTITY_EXIST(last)) {
                 car = last;
-            } else {
+            } else if (find_parked && !INTERIOR::GET_INTERIOR_FROM_ENTITY(ped)) {
+                // Off unless asked for: GET_CLOSEST_VEHICLE has faulted with a game lock held, and the game then stops
+                // itself half a minute later. Off, a delivered car gets its damage back when it is got into.
                 const Vector3 me_now = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
                 for (const auto& entry : g_saved) {
                     const Vehicle found = vh::invoke<Vehicle>(0xC9BAE7E4AD0BA2FCull, me_now, 200.0f, entry.first, 70);  // GET_CLOSEST_VEHICLE
@@ -287,6 +313,9 @@ void script() {
             body_before = seen.body;
         }
         const bool back = came_back(same, moved);
+        const bool mended = !back && now >= holding_until && repaired(looked, seen);
+        looked = seen;
+        if (mended) refit_hood(car);
         last = car;
         last_at = at;
 

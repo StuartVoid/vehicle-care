@@ -7,8 +7,10 @@ It watches the car you are in, or were last in, and remembers its condition. Whe
 nothing is held: damage, gas stations and body shops work as usual.
 
 - **Damage:** engine, body and fuel tank health, broken glass, burst tyres and missing doors.
-- **The delivery app:** no "Repair". A damaged car is offered as "Request", at the normal price, and arrives as it
-  was left. This is so while `keep_damage` is 1.
+- **The delivery app:** no "Repair". A damaged car is offered as "Request", at the normal price, and comes with the
+  condition it was left in. This is so while `keep_damage` is 1.
+- **A lost hood:** the game's own repair does not draw it again. The plugin takes the hood off and fits it again
+  as soon as it sees the repair.
 - **Fuel:** never more than it had. Saves, deliveries and repairs add none; gas stations work as usual.
 - **Empty tank:** a car brought to you with an empty tank gets a tenth of it, for `refuel_price` ($20).
 - **Older saves:** the history is kept over the game's clock, so an older save gets the car as it was then.
@@ -18,7 +20,8 @@ nothing is held: damage, gas stations and body shops work as usual.
 - Dents are not kept: the game has no way for a plugin to read or set them.
 - A burst tyre comes back looking and driving whole: only the game's record of it says burst.
 - The app does not say "Refuel" for an empty car; it says "Request".
-- A car is found again only while it is the closest of its model within 200 m, or once it is entered.
+- A delivered or loaded car gets its condition back once you get into it. With `find_parked` 1 it gets it as you
+  walk up (the closest of its model within 200 m), but that search has crashed the game.
 - A car is told apart by its model, and by its in-game reference while that lasts. Two cars of the same model can be
   mixed up after a load.
 - The cash is written in the game's memory, on Xbox Series build 1.0.2.1 only. On any other build, or if the balance
@@ -37,7 +40,7 @@ Needs [ViceHook](https://github.com/0x000NULL/vicehook) in the game folder. Put 
 
 | File in `mods` | What it is |
 | --- | --- |
-| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price` |
+| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price`, `find_parked` (0) |
 | `vehicle-care.txt` | What is remembered of each car; delete it to forget |
 | `vehicle-care.log` | What the plugin did |
 

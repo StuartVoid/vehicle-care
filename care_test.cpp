@@ -145,6 +145,25 @@ int main() {
     assert(brought(false, 0.0f, true) && !brought(false, 0.0f, false));
     assert(empty_tank(0.0f, 50) && !empty_tank(5.0f, 50));
 
+    // Repaired: whole where it was not a look ago, or broken doors the game has cleared.
+    const Condition after_repair{1, 1, 1, 30.0f, false};
+    Condition hurt = after_repair;
+    hurt.engine = 0.7f;
+    assert(repaired(hurt, after_repair) && !repaired(after_repair, after_repair) && !repaired(after_repair, hurt) && !repaired(hurt, hurt));
+    Condition no_hood = after_repair;
+    no_hood.doors = 16;
+    assert(repaired(no_hood, after_repair) && !repaired(after_repair, no_hood));
+
+    // A gas station's repair, as seen in game: the body whole and the hood no longer "broken", the engine still hurt.
+    Condition gas_before = after_repair;
+    gas_before.engine = 0.85f;
+    gas_before.body = 0.75f;
+    gas_before.doors = 16;
+    Condition gas_after = gas_before;
+    gas_after.body = 1;
+    gas_after.doors = 0;
+    assert(repaired(gas_before, gas_after) && !repaired(gas_after, gas_after));
+
     std::puts("care_test: ok");
     return 0;
 }

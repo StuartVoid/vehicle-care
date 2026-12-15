@@ -48,6 +48,13 @@ inline bool differs(const Condition& a, const Condition& b) {
            a.tyres != b.tyres || a.doors != b.doors;
 }
 
+// Whether a look shows the car just repaired: a health made whole that was not a look ago, or a door the game no
+// longer calls broken. Either part alone counts: a gas station mends the body and leaves the engine hurt.
+inline bool repaired(const Condition& before, const Condition& now) {
+    const auto mended = [](float was, float is) { return is > 1 - kWorse && was < is - kWorse; };
+    return mended(before.engine, now.engine) || mended(before.body, now.body) || (before.doors & ~now.doors) != 0;
+}
+
 // The game bends what a health setter is given (the engine reads 0 from a fifth of the damage), not by the same
 // for every part, and not in proportion. So: set, look, correct, and never step past what has already been seen to
 // be too little or too much. The setter gets 1 - the damage returned here.

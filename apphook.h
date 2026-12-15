@@ -1,5 +1,6 @@
 // The delivery app is told a car has no damage, so it offers its own "Request" (no repair) in place of "Repair": it
-// reads body health and three unnamed damage amounts. Every other script, and the mod's own reads (`ours`), get the
+// reads body health and three unnamed damage amounts. That script does more than the app (a gas station's repair was
+// greyed out), so it is told this only with the phone out. Every other script, and the mod's own reads (`ours`), get the
 // truth.
 #pragma once
 #include <windows.h>
@@ -19,6 +20,7 @@ struct Call {
 using Handler = void (*)(Call*);
 
 inline bool ours = false;
+inline bool phone = false;  // the player has the phone out, or had it a moment ago
 constexpr uint32_t kApp = 0x5b5eeffe;  // the app script's name hash
 inline Handler script_name;  // GET_HASH_OF_THIS_SCRIPT_NAME, never hooked
 
@@ -93,7 +95,7 @@ template <int I>
 void answer(Call* call) {
     Check& check = checks[I];
     check.original(call);
-    if (ours || !call->ret) return;
+    if (ours || !phone || !call->ret) return;
     if (asking_script() != kApp) return;
     uint64_t cell = 0;
     std::memcpy(&cell, &check.healthy, sizeof check.healthy);
