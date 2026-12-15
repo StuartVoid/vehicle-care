@@ -28,9 +28,49 @@ using DentPtr = std::shared_ptr<const Dent>;
 
 constexpr uint32_t kMostPoints = 0x1000;
 
+// probe::copy asks the system about the address every time, and in the game's process that takes about a millisecond: a
+// read of the dent made 36 of them and held the frame for 30 to 70 ms. Here a region found readable is remembered for 20 s.
+// ponytail: a region unmapped within those 20 s would fault; the game's pools stay mapped.
+struct Verified {
+    uint64_t from, to;
+    ULONGLONG at;
+};
+inline std::vector<Verified> verified;
+
+inline bool known_readable(uint64_t from, size_t n) {
+    const ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < verified.size();) {
+        if (now - verified[i].at > 20000) {
+            verified.erase(verified.begin() + i);
+            continue;
+        }
+        if (from >= verified[i].from && from + n <= verified[i].to) return true;
+        ++i;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(from), &info, sizeof info) != sizeof info) return false;
+    constexpr DWORD kRead = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+    if (info.State != MEM_COMMIT || !(info.Protect & kRead) || (info.Protect & PAGE_GUARD)) return false;
+    const uint64_t start = reinterpret_cast<uint64_t>(info.BaseAddress), end = start + info.RegionSize;
+    if (from + n > end) return false;
+    if (verified.size() > 64) verified.clear();
+    verified.push_back({start, end, now});
+    return true;
+}
+
+inline bool copy_from(uint64_t from, void* to, size_t n) {
+    if (from < 0x10000 || !known_readable(from, n)) return false;
+    __try {
+        std::memcpy(to, reinterpret_cast<const void*>(from), n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 template <class T>
 inline bool read_at(uint64_t at, T* out) {
-    return at >= 0x10000 && probe::copy(reinterpret_cast<const void*>(at), out, sizeof(T));
+    return copy_from(at, out, sizeof(T));
 }
 
 inline bool write_at(uint64_t at, const void* data, size_t n) {
@@ -70,6 +110,14 @@ inline uint64_t skeleton_of(Vehicle car) {
     return drawable && read_at(drawable + 0x170, &skeleton) ? skeleton : 0;
 }
 
+inline double ms_lookup = 0, ms_rest = 0;  // where the last read spent its time
+inline double now_ms() {
+    LARGE_INTEGER t, hz;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&hz);
+    return 1000.0 * static_cast<double>(t.QuadPart) / static_cast<double>(hz.QuadPart);
+}
+
 struct Reading {
     bool known = false;  // false: the car is not there to be read
     DentPtr dent;        // null: no block, the car has no dent
@@ -77,7 +125,10 @@ struct Reading {
 
 inline Reading read(Vehicle car) {
     Reading r;
+    const double t0 = now_ms();
     const uint64_t skeleton = skeleton_of(car);
+    ms_lookup = now_ms() - t0;
+    struct Rest { double t0; ~Rest() { ms_rest = now_ms() - t0; } } rest{now_ms()};
     if (!skeleton) return r;
     uint64_t block = 0;
     if (!read_at(skeleton + 0x118, &block)) return r;
@@ -97,7 +148,7 @@ inline Reading read(Vehicle car) {
         const size_t at = dent->size();
         dent->resize(at + 4 + size_t{count} * 16);
         std::memcpy(dent->data() + at, &count, 4);
-        if (count && !probe::copy(reinterpret_cast<const void*>(array), dent->data() + at + 4, size_t{count} * 16)) return r;
+        if (count && !copy_from(array, dent->data() + at + 4, size_t{count} * 16)) return r;
     }
     r.known = true;
     r.dent = std::move(dent);

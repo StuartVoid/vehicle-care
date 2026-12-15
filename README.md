@@ -43,7 +43,7 @@ Needs [ViceHook](https://github.com/0x000NULL/vicehook) in the game folder. Put 
 
 | File in `mods` | What it is |
 | --- | --- |
-| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price` |
+| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price`, `ignore_models` (rentals that keep nothing; the e-scooter by default) |
 | `vehicle-care.txt` | What is remembered of each car; delete it to forget |
 | `vehicle-care.log` | What the plugin did |
 

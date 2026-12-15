@@ -191,7 +191,8 @@ int main() {
         e.dent = shape(2.0f);
         assert(remember(h, e, r) && h.size() == 2);
         for (int i = 0; i < 8; ++i) h.push_back(Entry{6000 + i, Condition{}, 5, 5, 0, shape(10.0f + i)});
-        trim_dents(h);
+        for (Entry& x : h) x.run = r.id;
+        trim_dents(h, r.id);
         size_t kept = 0;
         for (const Entry& x : h) kept += x.dent != nullptr;
         assert(kept == 6 && h.back().dent && !h[0].dent);
@@ -199,8 +200,15 @@ int main() {
         std::vector<Entry> g;
         const auto one = shape(3.0f);
         for (int i = 0; i < 20; ++i) g.push_back(Entry{7000 + i, Condition{}, 5, 5, 0, one});
-        trim_dents(g);
+        for (Entry& x : g) x.run = r.id;
+        trim_dents(g, r.id);
         assert(g[0].dent && g[19].dent);
+        // another stretch of play, later on the clock, does not push the present one out
+        std::vector<Entry> o;
+        for (int i = 0; i < 8; ++i) o.push_back(Entry{9000 + i, Condition{}, 5, 5, r.id + 1, shape(20.0f + i)});
+        o.push_back(Entry{100, Condition{}, 5, 5, r.id, shape(40.0f)});
+        trim_dents(o, r.id);
+        assert(o.back().dent);
     }
 
     std::puts("care_test: ok");

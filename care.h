@@ -132,15 +132,18 @@ inline bool same_dent(const std::shared_ptr<const std::vector<uint8_t>>& a, cons
     return true;
 }
 
-// A dent is 50 KB: only the newest few different ones of a model are kept (entries with the same one share it).
-// ponytail: an older save gets the damage but no dent; a longer reach would need a bigger file.
-inline void trim_dents(std::vector<Entry>& all, size_t keep = 6) {
+// A dent is 50 KB: only the newest few different ones of a model are kept (entries with the same one share it). The present
+// stretch of play comes first, whatever its game time: entries of another stretch lie later on the clock and must not push
+// the present crash out. ponytail: an older save gets the damage but no dent; a longer reach would need a bigger file.
+inline void trim_dents(std::vector<Entry>& all, int run, size_t keep = 6) {
     std::vector<const std::vector<uint8_t>*> kept;
-    for (auto e = all.rbegin(); e != all.rend(); ++e) {
-        if (!e->dent) continue;
-        if (std::find(kept.begin(), kept.end(), e->dent.get()) != kept.end()) continue;
-        if (kept.size() < keep) kept.push_back(e->dent.get());
-        else e->dent.reset();
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto e = all.rbegin(); e != all.rend(); ++e) {
+            if (!e->dent || (e->run == run) != (pass == 0)) continue;
+            if (std::find(kept.begin(), kept.end(), e->dent.get()) != kept.end()) continue;
+            if (kept.size() < keep) kept.push_back(e->dent.get());
+            else e->dent.reset();
+        }
     }
 }
 

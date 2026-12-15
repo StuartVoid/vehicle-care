@@ -44,6 +44,7 @@ Keep g_keep;
 int g_refuel_price = 20;  // for the tenth of a tank a car brought empty gets; 0: free
 bool g_record = false;  // the dent and registered-vehicle recordings (probe.h)
 std::map<uint64_t, std::vector<Entry>> g_saved;  // by model
+std::set<uint64_t> g_ignored;  // models that are not kept: rentals such as the e-scooter
 
 void say(const char* format, ...) {
     FILE* f = nullptr;
@@ -55,6 +56,24 @@ void say(const char* format, ...) {
     std::fputc('\n', f);
     std::fclose(f);
 }
+
+// Logs a stretch of work that took long (the game stutters when a script holds a frame): `what`, in milliseconds.
+struct Slow {
+    const char* what;
+    LARGE_INTEGER from;
+    explicit Slow(const char* w) : what(w) { QueryPerformanceCounter(&from); }
+    ~Slow() {
+        static int logged = 0;
+        LARGE_INTEGER to, hz;
+        QueryPerformanceCounter(&to);
+        QueryPerformanceFrequency(&hz);
+        const double ms = 1000.0 * static_cast<double>(to.QuadPart - from.QuadPart) / static_cast<double>(hz.QuadPart);
+        if (ms > 15.0 && logged < 300) {
+            ++logged;
+            say("slow: %s took %.0f ms", what, ms);
+        }
+    }
+};
 
 void load() {
     FILE* f = nullptr;
@@ -110,8 +129,20 @@ void save_dents() {
             if (e.dent && std::find(shapes.begin(), shapes.end(), e.dent.get()) == shapes.end()) shapes.push_back(e.dent.get());
         }
     }
+    // Written only when what it holds changed: it is big, and the history is saved every few seconds.
+    static std::string written;
+    std::string now;
+    for (const auto& [model, history] : g_saved) {
+        for (const Entry& e : history) {
+            if (!e.dent) continue;
+            const uint64_t key[5] = {model, static_cast<uint64_t>(e.when), e.ref_a, e.ref_b, reinterpret_cast<uint64_t>(e.dent.get())};
+            now.append(reinterpret_cast<const char*>(key), sizeof key);
+        }
+    }
+    if (now == written) return;
     FILE* f = nullptr;
     if (fopen_s(&f, next.c_str(), "wb") != 0 || !f) return;
+    written = std::move(now);
     const uint32_t count = static_cast<uint32_t>(shapes.size());
     std::fwrite(&kShapeFile, 4, 1, f);
     std::fwrite(&count, 4, 1, f);
@@ -136,6 +167,7 @@ void save_dents() {
 }
 
 void save() {
+    Slow slow("save");
     save_dents();
     // Written beside and moved over, so a game closed meanwhile leaves the old file whole.
     const std::string path = g_dir + "vehicle-care.txt", next = path + ".new";
@@ -155,6 +187,23 @@ int setting(const char* name, int otherwise) {
     char value[16] = {};
     GetPrivateProfileStringA("vehicle-care", name, "", value, sizeof value, (g_dir + "vehicle-care.ini").c_str());
     return value[0] ? std::atoi(value) : otherwise;
+}
+
+// ignore_models: hex model keys, separated by commas or spaces.
+void read_ignored() {
+    char value[256] = {};
+    GetPrivateProfileStringA("vehicle-care", "ignore_models", "8ea8fc103c513f9a", value, sizeof value, (g_dir + "vehicle-care.ini").c_str());
+    for (char* at = value; *at;) {
+        char* end = nullptr;
+        const unsigned long long model = std::strtoull(at, &end, 16);
+        if (end == at) {
+            ++at;
+            continue;
+        }
+        g_ignored.insert(model);
+        at = end;
+    }
+    for (const uint64_t model : g_ignored) g_saved.erase(model);
 }
 
 Condition look_at(Vehicle car, float level) {
@@ -221,6 +270,7 @@ void script() {
     g_record = setting("record", 0) != 0 && getGameVersion() == kBuild;
     load();
     load_dents();
+    read_ignored();
     say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, refuel price %d",
         g_saved.size(), g_keep.damage, g_keep.fuel, g_refuel_price);
     say("own cars: %d of 3 tag calls watched", apphook::watch_tags(static_cast<const uint8_t*>(getGameBase())));
@@ -261,6 +311,7 @@ void script() {
 
     for (;;) {
         WAIT(100);  // short, so a repaired car is seen at once
+        Slow whole("one pass");
         const ULONGLONG now = GetTickCount64();
         if (dirty && now >= save_at) {
             save();
@@ -357,6 +408,7 @@ void script() {
         Condition seen = look_at(car, level);
 
         const uint64_t key = vh::invoke<uint64_t>(GET_ENTITY_MODEL_KEY, car);
+        if (g_ignored.count(key)) continue;  // a rental: it keeps nothing
         // What was kept under the lower half of the key is moved to the whole one.
         if (const auto old = g_saved.find(key & 0xFFFFFFFF); key >> 32 && old != g_saved.end()) {
             g_saved[key] = std::move(old->second);
@@ -479,6 +531,7 @@ void script() {
         if (dent_to_give && now >= dent_at) {
             // Every half second until the car is there to be given it.
             dent_at = now + 500;
+            Slow slow("shape give");
             std::string what;
             const dents::Gave gave = shape::give(car, *dent_to_give, &what);
             say("shape: %zu bytes, %s: %s", dent_to_give->size(), gave == dents::Gave::Wait ? "not yet" : "given", what.c_str());
@@ -487,14 +540,16 @@ void script() {
                 dent_to_give = nullptr;
             }
         } else if (dents_on && !dent_to_give && now >= dent_read_at) {
-            dent_read_at = now + 500;
+            dent_read_at = now + 1000;
+            Slow slow("shape read");
             const shape::Reading r = shape::read(car);
+            if (dents::ms_lookup + dents::ms_rest > 15) say("slow detail: lookup %.0f ms, the rest %.0f ms", dents::ms_lookup, dents::ms_rest);
             if (r.known && !same_dent(dent_seen, r.shape)) dent_seen = r.shape;
         }
         Entry now_entry{clock, seen, car.a, car.b};
         now_entry.dent = dent_seen;
         if (remember(g_saved[key], now_entry, run)) {
-            trim_dents(g_saved[key]);
+            trim_dents(g_saved[key], run.id);
             dirty = true;
         }
     }
