@@ -15,6 +15,7 @@
 
 #include "apphook.h"
 #include "care.h"
+#include "dents.h"
 #include "main.h"
 #include "money.h"
 #include "natives.h"
@@ -67,7 +68,49 @@ void load() {
     std::fclose(f);
 }
 
+// The dents, beside the conditions: one record per entry that has one, found again by model, time and car.
+// u64 model, i64 when, u64 ref_a, u64 ref_b, u32 size, bytes.
+void load_dents() {
+    FILE* f = nullptr;
+    if (fopen_s(&f, (g_dir + "vehicle-care-dents.bin").c_str(), "rb") != 0 || !f) return;
+    uint64_t model, a, b;
+    long long when;
+    uint32_t size;
+    while (std::fread(&model, 8, 1, f) == 1 && std::fread(&when, 8, 1, f) == 1 && std::fread(&a, 8, 1, f) == 1 &&
+           std::fread(&b, 8, 1, f) == 1 && std::fread(&size, 4, 1, f) == 1 && size && size <= dents::kMostPoints * 16 * dents::kArrays) {
+        auto dent = std::make_shared<dents::Dent>(size);
+        if (std::fread(dent->data(), 1, size, f) != size) break;
+        const auto found = g_saved.find(model);
+        if (found == g_saved.end()) continue;
+        for (Entry& e : found->second) {
+            if (e.when == when && e.ref_a == a && e.ref_b == b) e.dent = dent;
+        }
+    }
+    std::fclose(f);
+}
+
+void save_dents() {
+    const std::string path = g_dir + "vehicle-care-dents.bin", next = path + ".new";
+    FILE* f = nullptr;
+    if (fopen_s(&f, next.c_str(), "wb") != 0 || !f) return;
+    for (const auto& [model, history] : g_saved) {
+        for (const Entry& e : history) {
+            if (!e.dent) continue;
+            const uint32_t size = static_cast<uint32_t>(e.dent->size());
+            std::fwrite(&model, 8, 1, f);
+            std::fwrite(&e.when, 8, 1, f);
+            std::fwrite(&e.ref_a, 8, 1, f);
+            std::fwrite(&e.ref_b, 8, 1, f);
+            std::fwrite(&size, 4, 1, f);
+            std::fwrite(e.dent->data(), 1, size, f);
+        }
+    }
+    std::fclose(f);
+    MoveFileExA(next.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 void save() {
+    save_dents();
     // Written beside and moved over, so a game closed meanwhile leaves the old file whole.
     const std::string path = g_dir + "vehicle-care.txt", next = path + ".new";
     FILE* f = nullptr;
@@ -145,6 +188,7 @@ void script() {
     g_refuel_price = setting("refuel_price", 20);
     g_record = setting("record", 0) != 0 && getGameVersion() == kBuild;
     load();
+    load_dents();
     say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, refuel price %d",
         g_saved.size(), g_keep.damage, g_keep.fuel, g_refuel_price);
     say("own cars: %d of 3 tag calls watched", apphook::watch_tags(static_cast<const uint8_t*>(getGameBase())));
@@ -165,6 +209,10 @@ void script() {
     Trial damage[3];
     ULONGLONG holding_until = 0, try_at = 0, save_at = 0;
     bool dirty = false;
+    // The dent: what the car shows now (for the history), what is to be given back, and the pace of looking.
+    dents::DentPtr dent_seen, dent_to_give;
+    ULONGLONG dent_until = 0, dent_at = 0, dent_read_at = 0;
+    const bool dents_on = getGameVersion() == kBuild && g_keep.damage;
 
     ULONGLONG phone_at = 0;
     std::map<uint64_t, Vector3> left;  // where each car was last seen close by, since the load
@@ -311,6 +359,7 @@ void script() {
         const bool mended = !back && now >= holding_until && repaired(looked, seen);
         looked = seen;
         if (mended) refit_hood(car);
+        if (!same) dent_seen = dent_to_give = nullptr;
         last = car;
         last_at = at;
 
@@ -337,6 +386,11 @@ void script() {
                 wanted = restore(seen, held, g_keep);
                 damage[0] = damage[1] = damage[2] = {};
                 try_at = 0;
+                dent_seen = had->dent;
+                dent_to_give = dents_on ? had->dent : nullptr;
+                dent_until = now + 20000;
+                dent_at = now + 5500;  // after the damage has been given back
+                say("dent: %s", had->dent ? "one is kept for this car" : "none kept for this car");
                 say("had ref %llx:%llx engine %.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u; comes as engine "
                     "%.2f body %.2f tank %.2f fuel %.1f glass %u tyres %u doors %u",
                     had->ref_a, had->ref_b, held.engine, held.body, held.tank, held.fuel, held.windows, held.tyres, held.doors,
@@ -379,7 +433,32 @@ void script() {
             left[key] = at;
         }
 
-        if (remember(g_saved[key], {clock, seen, car.a, car.b}, run)) dirty = true;
+        // ---- The dent: given back to a car that came back, and kept from the car as it is.
+        if (dent_to_give && now >= dent_until) dent_to_give = nullptr;
+        if (dent_to_give && now >= dent_at) {
+            // Every half second until the car is there to be given it.
+            dent_at = now + 500;
+            uint32_t count = 0;
+            bool had_block = false;
+            const dents::Gave gave = dents::give(car, *dent_to_give, &count, &had_block);
+            say("dent: %zu bytes given, %s (block %s, it holds %u points)", dent_to_give->size(),
+                gave == dents::Gave::Done ? "done" : gave == dents::Gave::Wait ? "not yet" : "failed",
+                had_block ? "was there" : "made", count);
+            if (gave != dents::Gave::Wait) {
+                dent_seen = dent_to_give;
+                dent_to_give = nullptr;
+            }
+        } else if (dents_on && !dent_to_give && now >= dent_read_at) {
+            dent_read_at = now + 500;
+            const dents::Reading r = dents::read(car);
+            if (r.known && !dents::same(dent_seen, r.dent)) dent_seen = r.dent;
+        }
+        Entry now_entry{clock, seen, car.a, car.b};
+        now_entry.dent = dent_seen;
+        if (remember(g_saved[key], now_entry, run)) {
+            trim_dents(g_saved[key]);
+            dirty = true;
+        }
     }
 }
 

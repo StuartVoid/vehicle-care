@@ -7,6 +7,8 @@ It watches the car you are in, or were last in, and remembers its condition. Whe
 nothing is held: damage, gas stations and body shops work as usual.
 
 - **Damage:** engine, body and fuel tank health, broken glass, burst tyres and missing doors.
+- **Dents:** the shape of the body is kept too (Xbox Series build 1.0.2.1 only), in `vehicle-care-dents.bin`. It is
+  given back a few seconds after the car appears, so the car shows repaired for that moment.
 - **The delivery app:** no "Repair". A damaged car is offered as "Request", at the normal price, and comes with the
   condition it was left in. This is so while `keep_damage` is 1.
 - **A lost hood:** the game's own repair does not draw it again. The plugin takes the hood off and fits it again
@@ -17,7 +19,8 @@ nothing is held: damage, gas stations and body shops work as usual.
 
 ## Limits
 
-- Dents are not kept: the game has no way for a plugin to read or set them.
+- Dents are kept for the newest few conditions of a model only; an older save gets the damage without the dent. Parts
+  that came off or were bent (headlights, radiator fan, loose panels) are not put back as they were.
 - A burst tyre comes back looking and driving whole: only the game's record of it says burst.
 - The app does not say "Refuel" for an empty car; it says "Request".
 - A delivered or loaded car gets its condition back as you walk up (within 200 m), once the game has tagged it as
@@ -31,7 +34,7 @@ nothing is held: damage, gas stations and body shops work as usual.
 - While a `record` setting is 1, what a crash changes in the game's records of the car is written to
   `vehicle-care-probe.txt`. If `vehicle-care-find.txt` is there too (lines of `name hexbytes`, taken from a save),
   memory is searched for those patterns, once in play and with the phone out. This is for
-  working out how to keep dents and how to read the delivery app's registered vehicles; neither works yet.
+  working out how to read the delivery app's registered vehicles; that does not work yet.
 
 ## Install
 

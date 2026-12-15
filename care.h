@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <excpt.h>
+#include <memory>
 #include <vector>
 
 struct Condition {
@@ -115,7 +116,21 @@ struct Entry {
     Condition c;
     uint64_t ref_a = 0, ref_b = 0;  // the car's script reference
     int run = 0;                    // 0: read from the file
+    std::shared_ptr<const std::vector<uint8_t>> dent;  // the car's dent (see dents.h); null: none
 };
+
+inline bool same_dent(const std::shared_ptr<const std::vector<uint8_t>>& a, const std::shared_ptr<const std::vector<uint8_t>>& b) {
+    return a == b || (a && b && *a == *b);
+}
+
+// A dent is 13 KB: only the newest few of a model's entries keep theirs. ponytail: an older save gets the damage but
+// no dent; a longer reach would need a bigger file.
+inline void trim_dents(std::vector<Entry>& all, size_t keep = 6) {
+    size_t n = 0;
+    for (auto e = all.rbegin(); e != all.rend(); ++e) {
+        if (e->dent && ++n > keep) e->dent.reset();
+    }
+}
 
 struct Run {
     int id = 1;
@@ -155,9 +170,10 @@ inline bool remember(std::vector<Entry>& all, Entry e, Run run, size_t cap = 200
     const bool dropped = all.size() != before;
     for (auto o = all.rbegin(); o != all.rend(); ++o) {
         if (o->ref_a != e.ref_a || o->ref_b != e.ref_b || !past(*o, run, e.when)) continue;
-        if (!differs(o->c, e.c)) return dropped;
+        if (!differs(o->c, e.c) && same_dent(o->dent, e.dent)) return dropped;
         if (o->run == run.id && e.when >= o->when && e.when - o->when < kSlack) {
             o->c = e.c;
+            o->dent = e.dent;
             return true;
         }
         break;

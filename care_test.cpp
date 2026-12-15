@@ -172,6 +172,25 @@ int main() {
     for (int i = 0; i < OwnCars::kMost; ++i) own.note(100 + i, 1);
     assert(own.a[0] == 100 + OwnCars::kMost - 1 && own.a[1] == 100);
 
+    // A dent alone makes a new entry; the newest few keep theirs.
+    {
+        std::vector<Entry> h;
+        Run r;
+        Entry e{1000, Condition{}, 5, 5};
+        assert(remember(h, e, r) && h.size() == 1);
+        e.dent = std::make_shared<const std::vector<uint8_t>>(16, uint8_t{1});
+        assert(remember(h, e, r) && h.size() == 1 && h[0].dent);  // same minute: updated in place
+        e.when = 5000;
+        assert(!remember(h, e, r));  // nothing changed
+        e.dent = std::make_shared<const std::vector<uint8_t>>(16, uint8_t{2});
+        assert(remember(h, e, r) && h.size() == 2);
+        for (int i = 0; i < 8; ++i) h.push_back(Entry{6000 + i, Condition{}, 5, 5, 0, h[0].dent});
+        trim_dents(h);
+        size_t kept = 0;
+        for (const Entry& x : h) kept += x.dent != nullptr;
+        assert(kept == 6 && h.back().dent && !h[0].dent);
+    }
+
     std::puts("care_test: ok");
     return 0;
 }
