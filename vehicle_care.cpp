@@ -35,7 +35,6 @@ constexpr int kHoodSlot = 1704829083;
 constexpr int kWithHoodSlot = -1392199551;
 // How long the hood stays off: long enough for the game to notice. 1000 worked in game, 0 did not.
 constexpr int kHoodOffMs = 100;
-constexpr int kOwnCar = 97028177;  // a tag the delivery app reads on the player's own cars
 
 std::string g_dir;
 Keep g_keep;
@@ -144,11 +143,11 @@ void refit_hood(Vehicle car) {
 void script() {
     g_keep = {setting("keep_damage", 1) != 0, setting("keep_fuel", 1) != 0};
     g_refuel_price = setting("refuel_price", 20);
-    const bool find_parked = setting("find_parked", 0) != 0;
     g_record = setting("record", 0) != 0 && getGameVersion() == kBuild;
     load();
     say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, refuel price %d",
         g_saved.size(), g_keep.damage, g_keep.fuel, g_refuel_price);
+    say("own cars: %d of 3 tag calls watched", apphook::watch_tags(static_cast<const uint8_t*>(getGameBase())));
     // Only with the damage kept: otherwise the app's "Repair" is the way to have a car repaired.
     if (g_keep.damage) {
         say("app: %d of 4 damage checks answered as healthy",
@@ -241,32 +240,28 @@ void script() {
 
         Vehicle car = inside ? PED::GET_VEHICLE_PED_IS_USING(ped, FALSE) : PLAYER::GET_PLAYERS_LAST_VEHICLE();
         // A car the app brought, or one standing there after a load, is not the last vehicle until it is entered: look
-        // for a remembered car not yet noticed. The tag is one the app reads on the player's own cars. Without it only
-        // a car close by just after a load is taken.
-        // ponytail: the nearest car of each model only, so a stranger's standing nearer hides yours until you are closer.
+        // through the cars the game has tagged as the player's for one of a remembered model not yet noticed.
+        // (GET_CLOSEST_VEHICLE did this before, and faulted with a game lock held.)
         if (!inside) {
             const bool no_car = !car.valid() || !ENTITY::DOES_ENTITY_EXIST(car);
             if (now < holding_until && last.valid() && ENTITY::DOES_ENTITY_EXIST(last)) {
                 car = last;
-            } else if (find_parked && !INTERIOR::GET_INTERIOR_FROM_ENTITY(ped)) {
-                // Off unless asked for: GET_CLOSEST_VEHICLE has faulted with a game lock held, and the game then stops
-                // itself half a minute later. Off, a delivered car gets its damage back when it is got into.
+            } else {
                 const Vector3 me_now = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
-                for (const auto& entry : g_saved) {
-                    const Vehicle found = vh::invoke<Vehicle>(0xC9BAE7E4AD0BA2FCull, me_now, 200.0f, entry.first, 70);  // GET_CLOSEST_VEHICLE
-                    if (!found.valid()) continue;
+                for (int i = 0; i < OwnCars::kMost; ++i) {
+                    const Vehicle found{apphook::own.a[i], apphook::own.b[i]};
+                    if (!found.valid() || !ENTITY::DOES_ENTITY_EXIST(found)) continue;
                     if (noticed.count({found.a, found.b})) {
                         if (no_car) car = found;
                         continue;
                     }
                     const Vector3 there = ENTITY::GET_ENTITY_COORDS(found, TRUE);
                     const float away = std::hypot(there.x - me_now.x, there.y - me_now.y);
-                    const bool tagged = DECORATOR::DECOR_EXIST_ON(found, kOwnCar) != 0;
-                    if (tagged || (no_car && now < settling_until + 30000 && away < 20.0f)) {
-                        say("found a car: model %llx, %.0f m away, tagged %d", entry.first, away, tagged);
-                        car = found;
-                        break;
-                    }
+                    const uint64_t model = vh::invoke<uint64_t>(GET_ENTITY_MODEL_KEY, found);
+                    if (away > 200.0f || !g_saved.count(model)) continue;
+                    say("found a car: model %llx, %.0f m away", model, away);
+                    car = found;
+                    break;
                 }
             }
         }

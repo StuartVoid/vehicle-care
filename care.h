@@ -91,6 +91,21 @@ inline bool brought(bool left_known, float moved_metres, bool phone_lately) {
 // Under this a tank counts as empty.
 inline bool empty_tank(float fuel, float capacity) { return fuel <= capacity * 0.01f; }
 
+// The last cars the game's scripts tagged as the player's own, each once, the oldest giving way.
+struct OwnCars {
+    static constexpr int kMost = 32;
+    uint64_t a[kMost] = {}, b[kMost] = {};  // a script reference, in its two halves
+    int next = 0;
+    void note(uint64_t car_a, uint64_t car_b) {
+        for (int i = 0; i < kMost; ++i) {
+            if (a[i] == car_a && b[i] == car_b) return;
+        }
+        a[next] = car_a;
+        b[next] = car_b;
+        next = (next + 1) % kMost;
+    }
+};
+
 // ---- History --------------------------------------------------------------
 // One car (model) keeps its conditions over the game's clock, so that an older save gets the condition
 // of its own time. A "run" is one stretch of play between two loads.

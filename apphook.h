@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "MinHook.h"
+#include "care.h"
 
 namespace apphook {
 
@@ -111,6 +112,39 @@ inline int install(const uint8_t* base) {
     for (int i = 0; i < 4; ++i) {
         void* at = find(base, checks[i].id);
         if (at && MH_CreateHook(at, reinterpret_cast<void*>(hooks[i]), reinterpret_cast<void**>(&checks[i].original)) == MH_OK &&
+            MH_EnableHook(at) == MH_OK) {
+            ++hooked;
+        }
+    }
+    return hooked;
+}
+
+// ---- The player's own cars -------------------------------------------------
+// The game's scripts tag them (a delivery, a load) and ask for the tag; each such car is noted. Nothing is searched for.
+inline OwnCars own;
+inline Handler tags[3];  // DECOR_SET_BOOL, DECOR_GET_BOOL, DECOR_EXIST_ON
+constexpr uint32_t kOwnTag = 97028177;
+
+template <int I>
+void tag(Call* call) {
+    // Read before the call: a native may answer into its own arguments.
+    const bool wanted = call->argc >= 3 && static_cast<uint32_t>(call->args[2]) == kOwnTag;
+    const uint64_t a = wanted ? call->args[0] : 0, b = wanted ? call->args[1] : 0;
+    const bool set = I == 0 && wanted && (call->args[3] & 0xFF) != 0;
+    tags[I](call);
+    if (wanted && (I == 0 ? set : call->ret && (*call->ret & 0xFF) != 0)) own.note(a, b);
+}
+
+// How many of the three are hooked.
+inline int watch_tags(const uint8_t* base) {
+    const MH_STATUS started = MH_Initialize();
+    if (started != MH_OK && started != MH_ERROR_ALREADY_INITIALIZED) return 0;
+    const uint64_t ids[] = {0x64E3C88D01D91B9Full, 0x8E544E68210C0E4Full, 0xCB9B2320262E3240ull};
+    void (*const hooks[])(Call*) = {&tag<0>, &tag<1>, &tag<2>};
+    int hooked = 0;
+    for (int i = 0; i < 3; ++i) {
+        void* at = find(base, ids[i]);
+        if (at && MH_CreateHook(at, reinterpret_cast<void*>(hooks[i]), reinterpret_cast<void**>(&tags[i])) == MH_OK &&
             MH_EnableHook(at) == MH_OK) {
             ++hooked;
         }

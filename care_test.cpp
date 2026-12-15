@@ -164,6 +164,14 @@ int main() {
     gas_after.doors = 0;
     assert(repaired(gas_before, gas_after) && !repaired(gas_after, gas_after));
 
+    // The player's own cars: each once, the oldest giving way.
+    OwnCars own;
+    own.note(7, 1);
+    own.note(7, 1);
+    assert(own.a[0] == 7 && own.b[0] == 1 && own.a[1] == 0 && own.next == 1);
+    for (int i = 0; i < OwnCars::kMost; ++i) own.note(100 + i, 1);
+    assert(own.a[0] == 100 + OwnCars::kMost - 1 && own.a[1] == 100);
+
     std::puts("care_test: ok");
     return 0;
 }
