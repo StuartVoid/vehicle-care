@@ -188,10 +188,10 @@ void save() {
     MoveFileExA(next.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
-int setting(const char* name, int otherwise) {
+int setting(const char* name, int otherwise, int base = 10) {
     char value[16] = {};
     GetPrivateProfileStringA("vehicle-care", name, "", value, sizeof value, (g_dir + "vehicle-care.ini").c_str());
-    return value[0] ? std::atoi(value) : otherwise;
+    return value[0] ? static_cast<int>(std::strtol(value, nullptr, base)) : otherwise;
 }
 
 Condition look_at(Vehicle car, float level) {
@@ -320,6 +320,10 @@ void script() {
     Trial damage[3];
     ULONGLONG holding_until = 0, try_at = 0, save_at = 0;
     bool dirty = false;
+    // Test keys: the tank of the car in play set to 0, 2, 50 or 100 percent (keyboard codes in hexadecimal, 0: off).
+    constexpr float kFuelSet[4] = {0.0f, 0.02f, 0.5f, 1.0f};
+    const int fuel_key[4] = {setting("fuel_key_0", 0x75, 16), setting("fuel_key_2", 0x76, 16), setting("fuel_key_50", 0x77, 16),
+                             setting("fuel_key_100", 0x78, 16)};
     // The dent: what the car shows now (for the history), what is to be given back, and the pace of looking.
     shape::ShapePtr dent_seen, dent_to_give;
     ULONGLONG dent_until = 0, dent_at = 0, dent_read_at = 0, dent_early_at = 0;
@@ -850,6 +854,15 @@ void script() {
         vh::invoke<void>(GET_PETROL_CAPACITY_AND_LEVEL, car, &capacity, &level);
         // Nothing read: a car still loading. Bikes and boats without a tank report no capacity.
         if (capacity <= 0 || !std::isfinite(level)) continue;
+        for (int k = 0; k < 4; ++k) {
+            // Pressed since the last look, and the game is the window in front.
+            if (!fuel_key[k] || !(GetAsyncKeyState(fuel_key[k]) & 1)) continue;
+            DWORD in_front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &in_front);
+            if (in_front != GetCurrentProcessId()) continue;
+            vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, kFuelSet[k]);
+            say("test key: the tank set to %.0f%% (%.1f of %.0f)", kFuelSet[k] * 100, kFuelSet[k] * capacity, capacity);
+        }
         // Its health is being put right (hold.h made it whole as it was handed over): that is no repair, and not its condition.
         if (prepped.count(car.b) || undoing.count(car.b)) continue;
         Condition seen = look_at(car, level);

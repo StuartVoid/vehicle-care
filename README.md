@@ -56,6 +56,7 @@ Needs [ViceHook](https://github.com/0x000NULL/vicehook) in the game folder. Put 
 | File in `mods` | What it is |
 | --- | --- |
 | `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price`, `hold_old_car` (0; 1 hands back the same car, see above), `restore_damage` (1: a car made anew gets its engine, windows, doors and fuel back), `restore_dents` (0) |
+| `vehicle-care.ini` (test keys) | `fuel_key_0`, `fuel_key_2`, `fuel_key_50`, `fuel_key_100`: keyboard codes in hexadecimal (default 75, 76, 77, 78: F6 to F9) that set the tank of the car in play to 0, 2, 50 or 100 percent; 0 turns one off |
 | `vehicle-care.txt`, `vehicle-care-shape.bin` | What is remembered of each car; delete them to forget |
 | `vehicle-care.log` | What the plugin did |
 
