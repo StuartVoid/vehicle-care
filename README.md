@@ -49,7 +49,7 @@ To uninstall, delete `vehicle-care.asi`. To make the plugin forget every car, de
 | `keep_fuel` | 1 | And with no more fuel than it had. |
 | `hold_old_car` | 1 | The game hands back your own car instead of making a new one. |
 | `restore_damage` | 1 | A car the game makes anew gets its engine, body, windows, doors and fuel back. |
-| `restore_dents` | 0 | And its dents. Off by default, because dents written into a new car do not always come out right. |
+| `restore_dents` | 0 | And its dents. **Experimental: not reliable and very buggy.** Dents often come out wrong or not at all. Leave it at `0` unless you want to test it. |
 | `refuel_price` | 20 | What the Refuel button charges for 10% of a tank. `0` turns the Refuel button off. |
 
 ## Known limits
@@ -57,7 +57,7 @@ To uninstall, delete `vehicle-care.asi`. To make the plugin forget every car, de
 - **Dents are not restored between saves.** After you load a save or restart the game, a car comes back with its
   engine, body damage and fuel, but without its dents and bent parts.
 - **One game session.** The same car is handed back only until you load a save or restart the game. After that the
-  car is a new one: it gets its damage and fuel back, but not its dents (unless `restore_dents=1`) or bent parts.
+  car is a new one: it gets its damage and fuel back, but not its dents or bent parts (`restore_dents=1` tries, but it is not reliable and very buggy).
 - **Two cars of the same model** cannot be told apart, so one stored car answers for both.
 - **Stored cars stay in the world** until a load or a restart, and the game's own vehicle limit caps how many.
 - **Tyres are not kept.** The game reports burst tyres on cars whose tyres look whole, so each car comes back with the
