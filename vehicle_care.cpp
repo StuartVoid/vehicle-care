@@ -324,6 +324,8 @@ void script() {
     constexpr float kFuelSet[4] = {0.0f, 0.02f, 0.5f, 1.0f};
     const int fuel_key[4] = {setting("fuel_key_0", 0x75, 16), setting("fuel_key_2", 0x76, 16), setting("fuel_key_50", 0x77, 16),
                              setting("fuel_key_100", 0x78, 16)};
+    bool fuel_down[4] = {};
+    int fuel_ask = -1;
     // The dent: what the car shows now (for the history), what is to be given back, and the pace of looking.
     shape::ShapePtr dent_seen, dent_to_give;
     ULONGLONG dent_until = 0, dent_at = 0, dent_read_at = 0, dent_early_at = 0;
@@ -818,6 +820,20 @@ void script() {
             probe::search(g_dir + "vehicle-care-probe.txt", patterns);
         }
 
+        // The test keys are looked at before anything can skip the pass: a key goes down once, and the tank is set
+        // when there is a car to set it on (the car in play, else the last one).
+        for (int k = 0; k < 4; ++k) {
+            const bool down = fuel_key[k] && (GetAsyncKeyState(fuel_key[k]) & 0x8000) != 0;
+            if (down && !fuel_down[k]) {
+                DWORD in_front = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &in_front);
+                if (in_front == GetCurrentProcessId()) {
+                    fuel_ask = k;
+                    say("test key %d (code %x) pressed", k, fuel_key[k]);
+                }
+            }
+            fuel_down[k] = down;
+        }
         Vehicle car = inside ? PED::GET_VEHICLE_PED_IS_USING(ped, FALSE) : PLAYER::GET_PLAYERS_LAST_VEHICLE();
         // A car the app brought, or one standing there after a load, is not the last vehicle until it is entered: look
         // through the cars the game has tagged as the player's for one of a remembered model not yet noticed.
@@ -846,6 +862,8 @@ void script() {
             }
         }
         if (!car.valid() || !ENTITY::DOES_ENTITY_EXIST(car)) {
+            if (fuel_ask >= 0) say("test key: no car to set the tank of");
+            fuel_ask = -1;
             last = {};
             continue;
         }
@@ -854,14 +872,10 @@ void script() {
         vh::invoke<void>(GET_PETROL_CAPACITY_AND_LEVEL, car, &capacity, &level);
         // Nothing read: a car still loading. Bikes and boats without a tank report no capacity.
         if (capacity <= 0 || !std::isfinite(level)) continue;
-        for (int k = 0; k < 4; ++k) {
-            // Pressed since the last look, and the game is the window in front.
-            if (!fuel_key[k] || !(GetAsyncKeyState(fuel_key[k]) & 1)) continue;
-            DWORD in_front = 0;
-            GetWindowThreadProcessId(GetForegroundWindow(), &in_front);
-            if (in_front != GetCurrentProcessId()) continue;
-            vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, kFuelSet[k]);
-            say("test key: the tank set to %.0f%% (%.1f of %.0f)", kFuelSet[k] * 100, kFuelSet[k] * capacity, capacity);
+        if (fuel_ask >= 0) {
+            vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, kFuelSet[fuel_ask]);
+            say("test key: the tank set to %.0f%% (%.1f of %.0f)", kFuelSet[fuel_ask] * 100, kFuelSet[fuel_ask] * capacity, capacity);
+            fuel_ask = -1;
         }
         // Its health is being put right (hold.h made it whole as it was handed over): that is no repair, and not its condition.
         if (prepped.count(car.b) || undoing.count(car.b)) continue;
