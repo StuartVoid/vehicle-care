@@ -17,7 +17,7 @@ sit in a car nothing is held: gas stations and body shops work as usual.
     car's saved damage on the car it hands over once more, and an engine taken to nothing that way leaves it dead.
   - It is put at the place the game made the new car at. When that place is far from you it waits, hidden, until you
     are within 300 m of it, or of where the car stands.
-- **Damage:** engine, body and fuel tank health, broken glass, burst tyres and missing doors are given back to a car
+- **Damage:** engine, body and fuel tank health, broken glass and missing doors are given back to a car
   the game made anew (`restore_damage`). A hood, door or boot that was off is deleted again, not dropped beside the
   car. The hood is never opened by the plugin: the game lifts it a little by itself when the engine is badly hurt.
 - **The delivery app's price:** no repair charge, only the base rate and delivery. A damaged car next to you is
@@ -34,7 +34,7 @@ sit in a car nothing is held: gas stations and body shops work as usual.
   condition back but not its dents (`restore_dents=1` writes them back, not reliably) or bent parts.
 - Two cars of one model cannot be told apart: the held one answers for both.
 - Every car held this way stays in the world until a load or a restart; the game's own limit bounds how many.
-- A burst tyre given back to a new car looks and drives whole: only the game's record of it says burst.
+- Tyres are not kept: the game reports a burst tyre (a mask of 65 or 144) on cars whose tyres look whole, and a burst given back looked whole or took a tyre off. Each new car starts with the tyres the game gives it.
 - The app does not say "Refuel" for an empty car; it says "Request".
 - A delivered or loaded car gets its condition back as you walk up (within 200 m), once the game has tagged it as
   yours; otherwise once you get into it.
@@ -55,7 +55,7 @@ Needs [ViceHook](https://github.com/0x000NULL/vicehook) in the game folder. Put 
 
 | File in `mods` | What it is |
 | --- | --- |
-| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price`, `hold_old_car` (0; 1 hands back the same car, see above), `restore_damage` (1: a car made anew gets its engine, tyres, windows, doors and fuel back), `restore_dents` (0) |
+| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price`, `hold_old_car` (0; 1 hands back the same car, see above), `restore_damage` (1: a car made anew gets its engine, windows, doors and fuel back), `restore_dents` (0) |
 | `vehicle-care.txt`, `vehicle-care-shape.bin` | What is remembered of each car; delete them to forget |
 | `vehicle-care.log` | What the plugin did |
 

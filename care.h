@@ -164,13 +164,17 @@ inline bool past(const Entry& e, Run run, long long now) {
 // out those of a twin that is still out there. Entries are in the order of their time.
 template <class Twin>
 const Entry* recall(const std::vector<Entry>& all, Run run, long long now, uint64_t a, uint64_t b, Twin twin) {
-    const Entry* other = nullptr;
+    // Of the model: what this start of the game saw (run != 0) before what the file holds, which may be another branch of play
+    // that only looks newer by the game's clock.
+    const Entry* seen = nullptr;
+    const Entry* filed = nullptr;
     for (auto e = all.rbegin(); e != all.rend(); ++e) {
         if (!past(*e, run, now)) continue;
         if (e->ref_a == a && e->ref_b == b) return &*e;
+        const Entry*& other = e->run ? seen : filed;
         if (!other && !twin(*e)) other = &*e;
     }
-    return other;
+    return seen ? seen : filed;
 }
 
 // Takes down a car's condition. True when the history changed.

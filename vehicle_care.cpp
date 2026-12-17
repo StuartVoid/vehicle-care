@@ -203,7 +203,8 @@ Condition look_at(Vehicle car, float level) {
     c.destroyed = c.engine <= 0 || ENTITY::IS_ENTITY_DEAD(car);  // as apphook::wrecked
     for (int i = 0; i < 8; ++i) {
         if (!VEHICLE::IS_VEHICLE_WINDOW_INTACT(car, i)) c.windows |= 1u << i;
-        if (VEHICLE::IS_VEHICLE_TYRE_BURST(car, i, FALSE)) c.tyres |= 1u << i;
+        // Tyres are not read: the game reports one burst (a mask of 65, 144) on cars whose tyres look whole, and the
+        // restored burst then showed nothing, or took a tyre off a car that had them.
         if (i < 6 && VEHICLE::_IS_VEHICLE_DOOR_BROKEN(car, i)) c.doors |= 1u << i;
     }
     return c;
@@ -224,7 +225,6 @@ void give(Vehicle car, const Condition& want, const Condition& seen, const Condi
     for (int i = 0; i < 8; ++i) {
         const unsigned bit = 1u << i;
         if (want.windows & ~seen.windows & bit) VEHICLE::REMOVE_VEHICLE_WINDOW(car, i);
-        if (want.tyres & ~seen.tyres & bit) VEHICLE::SET_VEHICLE_TYRE_BURST(car, i, FALSE, 1000.0f);
         // A door, hood or boot that was off is deleted (the flag), not dropped: nothing is left lying beside the car.
         if (want.doors & ~seen.doors & bit) VEHICLE::SET_VEHICLE_DOOR_BROKEN(car, i, TRUE);
     }
@@ -404,6 +404,11 @@ void script() {
         ULONGLONG until = 0, try_at = 0;
     };
     std::map<uint64_t, Undo> undoing;
+    struct Followed {
+        Entity car;
+        ULONGLONG until, next;
+    };
+    std::vector<Followed> followed_after;  // a car just handed over, told in the log once a second for a while
     constexpr ULONGLONG kUndoMs = 6000;  // short: it must not undo a crash that comes after
 
     for (;;) {
@@ -591,6 +596,7 @@ void script() {
                         u.body = p->second.body;
                         u.until = now + kUndoMs;
                         u.try_at = now + 1500;  // after the game's hurt
+                        followed_after.push_back({car.ref, now + 45000, now});
                         say("hold: car %llx handed over: to be put to engine %.2f, body %.2f; %s", car.ref.b, u.engine, u.body, tyres_of(car.ref).c_str());
                         prepped.erase(p);
                     } else if (!asking && now - p->second.at > 4000) {  // not the one asked for
@@ -642,6 +648,12 @@ void script() {
                 it = undoing.erase(it);
                 continue;
             }
+            // Not before the setters have taken effect and the game has done its part: right at the hand-over the car still reads
+            // as it was, and a car found so then would be let go just before it is made whole.
+            if (now < u.try_at) {
+                ++it;
+                continue;
+            }
             const float engine = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(u.car), body = VEHICLE::GET_VEHICLE_BODY_HEALTH(u.car);
             const bool engine_low = std::fabs(u.engine - engine) > 0.02f, body_low = std::fabs(u.body - body) > 0.02f;
             if (!engine_low && !body_low) {
@@ -691,6 +703,22 @@ void script() {
             }
             it = waiting.erase(it);
         }
+        for (auto it = followed_after.begin(); it != followed_after.end();) {
+            if (now >= it->until || !ENTITY::DOES_ENTITY_EXIST(it->car)) {
+                it = followed_after.erase(it);
+                continue;
+            }
+            if (now >= it->next) {
+                it->next = now + 1000;
+                const Vector3 p = ENTITY::GET_ENTITY_COORDS(it->car, TRUE), me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+                say("after: car %llx at %.1f,%.1f,%.1f (%.0f m from you), visible %d, frozen %d, doors lock %d, driveable %d, mission entity %d, alpha %d",
+                    it->car.b, p.x, p.y, p.z, std::hypot(p.x - me.x, p.y - me.y), ENTITY::IS_ENTITY_VISIBLE(it->car) != 0,
+                    ENTITY::_IS_ENTITY_FROZEN(it->car) != 0, VEHICLE::GET_VEHICLE_DOOR_LOCK_STATUS(it->car),
+                    VEHICLE::IS_VEHICLE_DRIVEABLE(it->car, FALSE, FALSE) != 0, ENTITY::IS_ENTITY_A_MISSION_ENTITY(it->car) != 0,
+                    ENTITY::GET_ENTITY_ALPHA(it->car));
+            }
+            ++it;
+        }
         for (auto it = settling.begin(); it != settling.end();) {
             const bool exists = ENTITY::DOES_ENTITY_EXIST(it->first) != 0;
             if (exists && !ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(it->first) && now < it->second) {
@@ -732,9 +760,17 @@ void script() {
                 continue;
             }
             const Entity old = it->old;
-            const Vector3 where = it->where, turned = it->turned;
+            Vector3 where = it->where, turned = it->turned;
             it = pending.erase(it);
             if (!ENTITY::DOES_ENTITY_EXIST(old)) continue;
+            // The new car's spot can be far below or above the street (30 m under it, in the sea, in one run): the stored car
+            // would come back out of reach and drowned. Then it is shown where it stands.
+            const Vector3 stands = ENTITY::GET_ENTITY_COORDS(old, TRUE);
+            if (std::fabs(where.z - stands.z) > 15.0f && std::hypot(where.x - stands.x, where.y - stands.y) < kNearby) {
+                say("hold: the stored car's place is %.0f m off in height: shown where it stands", where.z - stands.z);
+                where = stands;
+                turned = ENTITY::GET_ENTITY_ROTATION(old, 2);
+            }
             for (auto w = waiting.begin(); w != waiting.end();) w = w->car == old ? waiting.erase(w) : w + 1;
             const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
             const float away = std::hypot(where.x - me.x, where.y - me.y);
@@ -814,6 +850,8 @@ void script() {
         vh::invoke<void>(GET_PETROL_CAPACITY_AND_LEVEL, car, &capacity, &level);
         // Nothing read: a car still loading. Bikes and boats without a tank report no capacity.
         if (capacity <= 0 || !std::isfinite(level)) continue;
+        // Its health is being put right (hold.h made it whole as it was handed over): that is no repair, and not its condition.
+        if (prepped.count(car.b) || undoing.count(car.b)) continue;
         Condition seen = look_at(car, level);
 
         const uint64_t key = vh::invoke<uint64_t>(GET_ENTITY_MODEL_KEY, car);
@@ -882,6 +920,7 @@ void script() {
             if (had) {
                 if (hold::enabled) hold::follow(car);
                 held = had->c;
+                held.tyres = 0;  // see look_at: old records of the file may still hold some
                 // Held for a few seconds: a delivery may repair the car after it has appeared.
                 holding_until = now + 5000;
                 arrived = seen;

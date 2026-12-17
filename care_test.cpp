@@ -71,6 +71,15 @@ int main() {
     assert(recall(twins, first, 300, 3, 3, [](const Entry& e) { return e.ref_a == 2; })->c.engine == 0.4f);
     assert(recall(twins, first, 300, 3, 3, [](const Entry&) { return true; }) == nullptr);
 
+    // Another car of the model: what this start of the game saw beats a newer-looking record read from the file (another branch).
+    std::vector<Entry> mixed;
+    mixed.push_back({100, saved, 5, 5, 0});   // from the file
+    mixed.push_back({150, fresh, 6, 6, 3});   // seen since this start
+    mixed.push_back({180, saved, 7, 7, 0});   // from the file, newer
+    assert(recall(mixed, Run{3, 200}, 200, 9, 9, none)->c.engine == 1);  // fresh's engine
+    assert(recall(mixed, Run{4, 50}, 50, 9, 9, none)->c.engine == 0.4f);  // before it was seen: the file's
+    assert(recall(mixed, Run{3, 200}, 200, 7, 7, none)->c.engine == 0.4f);  // the very car still finds its own
+
     // The history stays short and keeps its oldest and newest.
     std::vector<Entry> long_drive;
     for (int i = 0; i < 500; ++i) {
