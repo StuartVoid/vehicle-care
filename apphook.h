@@ -22,8 +22,8 @@ using Handler = void (*)(Call*);
 
 inline bool ours = false;
 inline bool phone = false;  // the player has the phone out, or had it a moment ago
-// GET_VEHICLE_ENGINE_HEALTH, IS_ENTITY_DEAD and IS_VEHICLE_DRIVEABLE, never hooked.
-inline Handler engine_health, dead, driveable;
+// GET_VEHICLE_ENGINE_HEALTH and IS_ENTITY_DEAD, never hooked. (A car in water loses its engine there: no rule of its own.)
+inline Handler engine_health, dead;
 inline void (*note)(const char* line) = nullptr;
 
 constexpr uint64_t kWhole = 0x3F800000;  // 1.0f
@@ -96,12 +96,12 @@ inline bool wrecked(const uint64_t* car) {
         native(&asking);
         return static_cast<uint32_t>(said[0]);
     };
-    if (!dead || !engine_health || !driveable) return false;
+    if (!dead || !engine_health) return false;
     if (ask(dead, 2) & 0xFF) return true;
     const uint32_t bits = ask(engine_health, 2);
     float health = 0;
     std::memcpy(&health, &bits, sizeof health);
-    return health <= 0 || !(ask(driveable, 4) & 0xFF);
+    return health <= 0;
 }
 
 template <int I>
@@ -139,7 +139,6 @@ inline int install(const uint8_t* base) {
     if (started != MH_OK && started != MH_ERROR_ALREADY_INITIALIZED) return 0;
     engine_health = reinterpret_cast<Handler>(find(base, 0xBC4DDF7E6F240053ull));
     dead = reinterpret_cast<Handler>(find(base, 0x18AFB44582A4E077ull));
-    driveable = reinterpret_cast<Handler>(find(base, 0xF09D8C864792D64Eull));
     return hook_checks(base, std::make_integer_sequence<int, kChecks>{});
 }
 

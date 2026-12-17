@@ -57,3 +57,20 @@ Removals are queued by the function at `0x9EA7E0` (build 1.0.2.1; `DELETE_VEHICL
 and carried out later (`0xC89C20` empties a list), so a breakpoint on the car only shows the late step. Refusing the
 first for the cars followed keeps the ones a garage shows. Seen asking: engine cleanup jobs and the script native
 `0x696CF6284BD35199`.
+
+## What happens when a stored car is handed over
+
+The create task's result is written by `0xBCCB60`; the plugin writes the stored car's reference there in place of the
+new car's. The game then puts the saved damage of the car on the car the script got, a second time: the engine's damage
+came out exactly doubled in 18 of 18 hand-backs (engine 0.65 became 0.30, 0.30 became 0.00; the body took about 0.14
+more). An engine taken to 0 leaves the car dead (entity health 0), and putting the health back afterwards does not
+undo it. So the car is set to engine 1.0 and body 1.0 as it is written (the setters' handlers, called from the hook),
+and the game's second copy of the damage lands on a clean car and leaves it as it was. The plugin's pass then checks
+the health a moment later and corrects what is left, by trial.
+
+Ruled out, with the log to show it: the new car's deletion (it was kept hidden for half a minute: the hurt came at the
+hand-back all the same), falls, collisions, fire, water, script health setters and explosions, the place of the car.
+Not ruled out because it was never the cause but was found on the way: the new car is made at the very spot of the old
+one, so putting the old car there (collision on) before the new one is gone is a crash (the sound, the glass).
+
+The health setters bend what they are given: the engine reads 0 from a fifth of the damage.

@@ -51,6 +51,9 @@ std::map<uint64_t, std::vector<Entry>> g_saved;  // by model
 void say(const char* format, ...) {
     FILE* f = nullptr;
     if (fopen_s(&f, (g_dir + "vehicle-care.log").c_str(), "a") != 0 || !f) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::fprintf(f, "[%02d:%02d:%02d] ", t.wHour, t.wMinute, t.wSecond);
     va_list args;
     va_start(args, format);
     std::vfprintf(f, format, args);
@@ -197,7 +200,7 @@ Condition look_at(Vehicle car, float level) {
     c.body = VEHICLE::GET_VEHICLE_BODY_HEALTH(car);
     c.tank = VEHICLE::GET_VEHICLE_PETROL_TANK_HEALTH(car);
     c.fuel = level;
-    c.destroyed = c.engine <= 0 || !VEHICLE::IS_VEHICLE_DRIVEABLE(car, FALSE, FALSE);
+    c.destroyed = c.engine <= 0 || ENTITY::IS_ENTITY_DEAD(car);  // as apphook::wrecked
     for (int i = 0; i < 8; ++i) {
         if (!VEHICLE::IS_VEHICLE_WINDOW_INTACT(car, i)) c.windows |= 1u << i;
         if (VEHICLE::IS_VEHICLE_TYRE_BURST(car, i, FALSE)) c.tyres |= 1u << i;
@@ -217,12 +220,12 @@ void give(Vehicle car, const Condition& want, const Condition& seen, const Condi
     health(want.body, seen.body, arrived.body, damage[1], [&](float v) { VEHICLE::SET_VEHICLE_BODY_HEALTH(car, v); });
     health(want.tank, seen.tank, arrived.tank, damage[2], [&](float v) { VEHICLE::SET_VEHICLE_PETROL_TANK_HEALTH(car, v); });
     if (std::fabs(want.fuel - seen.fuel) > 0.2f) vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, want.fuel / capacity);
-    // The game lifts the hood of a badly hurt engine only once it is started. ponytail: 0.4 is a guess at where.
-    if (want.engine < 0.4f && arrived.engine > want.engine) VEHICLE::SET_VEHICLE_DOOR_OPEN(car, 4, TRUE, TRUE);
+    // The hood is left to the game: it lifts it a little by itself when the engine is badly hurt.
     for (int i = 0; i < 8; ++i) {
         const unsigned bit = 1u << i;
         if (want.windows & ~seen.windows & bit) VEHICLE::REMOVE_VEHICLE_WINDOW(car, i);
         if (want.tyres & ~seen.tyres & bit) VEHICLE::SET_VEHICLE_TYRE_BURST(car, i, FALSE, 1000.0f);
+        // A door, hood or boot that was off is deleted (the flag), not dropped: nothing is left lying beside the car.
         if (want.doors & ~seen.doors & bit) VEHICLE::SET_VEHICLE_DOOR_BROKEN(car, i, TRUE);
     }
 }
@@ -230,11 +233,17 @@ void give(Vehicle car, const Condition& want, const Condition& seen, const Condi
 // The game's repair leaves a hood that came off undrawn. Taking off the hood the car has and, a moment later, putting
 // the same one back, as a mod shop does when another one is looked at, draws it. In one go nothing is drawn.
 void refit_hood(Vehicle car) {
+    // The pass runs with `ours` set (the mod reads real values); while it waits here the scripts run, and must be filtered.
+    const auto wait = [](int ms) {
+        apphook::ours = false;
+        WAIT(ms);
+        apphook::ours = true;
+    };
     const int hood = vh::invoke<int>(GET_VEHICLE_PART_IN_SLOT, car, kHoodSlot);
     if (!hood) return say("repaired: no hood in its slot");
     const int with_it = vh::invoke<int>(GET_VEHICLE_PART_IN_SLOT, car, kWithHoodSlot);  // comes off along with the hood
     vh::invoke<void>(REMOVE_VEHICLE_PART, car, hood);
-    WAIT(kHoodOffMs);
+    wait(kHoodOffMs);
     if (!ENTITY::DOES_ENTITY_EXIST(car)) return;
     if (with_it) vh::invoke<void>(ADD_VEHICLE_PART, car, with_it);
     vh::invoke<void>(ADD_VEHICLE_PART, car, hood);
@@ -242,7 +251,7 @@ void refit_hood(Vehicle car) {
     // shows it closed and not slightly raised.
     for (int frame = 0; frame < 20 && ENTITY::DOES_ENTITY_EXIST(car); ++frame) {
         VEHICLE::SET_VEHICLE_DOOR_SHUT(car, 4, TRUE);
-        WAIT(0);
+        wait(0);
     }
     say("repaired: hood %d fitted again (with %d), shut", hood, with_it);
 }
@@ -284,7 +293,7 @@ void script() {
         hold::enabled ? "held" : "off");
     if (getGameVersion() == kBuild && hold::enabled) {
         say("hold: repair hook %s", hold::install_fix(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
-        say("hold: %d of 6 mending calls watched", hold::install_mends(static_cast<const uint8_t*>(getGameBase())));
+        say("hold: %d of %d mending calls watched", hold::install_mends(static_cast<const uint8_t*>(getGameBase())), hold::kMends);
         say("hold: result hook %s", hold::install_write(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
         say("hold: removal hook %s", hold::install_remove(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
     }
@@ -304,6 +313,8 @@ void script() {
     bool loading = true;
 
     Vehicle last{};
+    bool was_faded = false;  // what the player is put through, for the log
+    Vector3 was_at{};
     Vector3 last_at{};
     Condition held{}, arrived{}, wanted{}, looked{};  // looked: the car as it was a look ago
     Trial damage[3];
@@ -329,12 +340,78 @@ void script() {
     Vehicle doomed{};  // the new car that is to go; asked again until it is gone
     ULONGLONG doomed_until = 0;
     std::set<std::pair<uint64_t, uint64_t>> hidden;  // stored cars (hold.h) put out of sight
+    // A car handed to a script whose place is far from the player stays put away until the player is near: put down there
+    // at once, cars (the game's own too) lose most of their engine to something not found yet.
+    struct Waiting {
+        Entity car;
+        Vector3 where, turned;
+        ULONGLONG told = 0;
+    };
+    std::vector<Waiting> waiting;
+    std::vector<std::pair<Entity, ULONGLONG>> settling;  // cars brought back, kept still until the ground under them is loaded
+    constexpr float kNearby = 300.0f;
+    struct Pending {
+        Entity old, made;
+        Vector3 where, turned;
+        ULONGLONG at;
+    };
+    std::vector<Pending> pending;  // a stored car handed over, waiting for the new car at its place to be gone
+    // Which tyres are burst, and which are off the rim altogether, as two masks in a line of the log.
+    const auto tyres_of = [](Vehicle car) {
+        char text[48];
+        unsigned burst = 0, off = 0;
+        for (int w = 0; w < 8; ++w) {
+            burst |= VEHICLE::IS_VEHICLE_TYRE_BURST(car, w, FALSE) ? 1u << w : 0;
+            off |= VEHICLE::IS_VEHICLE_TYRE_BURST(car, w, TRUE) ? 1u << w : 0;
+        }
+        std::snprintf(text, sizeof text, "tyres burst %u, off the rim %u", burst, off);
+        return std::string(text);
+    };
+    const auto place = [&](const Entity& old, const Vector3& where, const Vector3& turned, ULONGLONG at) {
+        {
+            const Vector3 was = ENTITY::GET_ENTITY_COORDS(old, TRUE);
+            const Vector3 r = ENTITY::GET_ENTITY_ROTATION(old, 2);
+            say("place: from %.2f,%.2f,%.2f turned %.1f,%.1f,%.1f to %.2f,%.2f,%.2f turned %.1f,%.1f,%.1f; %s", was.x, was.y, was.z, r.x, r.y, r.z,
+                where.x, where.y, where.z, turned.x, turned.y, turned.z, tyres_of(old).c_str());
+        }
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(old, where, FALSE, FALSE, TRUE, 0.0f);
+        ENTITY::SET_ENTITY_ROTATION(old, turned, 2, TRUE);
+        ENTITY::SET_ENTITY_VELOCITY(old, Vector3{});
+        ENTITY::SET_ENTITY_COLLISION(old, TRUE, TRUE, FALSE);
+        ENTITY::SET_ENTITY_VISIBLE(old, TRUE);
+        // Kept still until the ground under it is loaded.
+        ENTITY::SET_ENTITY_LOAD_COLLISION_FLAG(old, TRUE);
+        ENTITY::FREEZE_ENTITY_POSITION(old, TRUE);
+        settling.push_back({old, at + 60000});
+        hidden.erase({old.a, old.b});
+        say("hold: the stored car brought back, ground %s", ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(old) ? "there" : "not loaded yet");
+    };
+    std::map<uint64_t, float> height_of;  // and its height
+    std::map<uint64_t, std::pair<float, float>> health_of;  // each followed car's engine and body, to say when one is hurt
+    // A car handed to a script is hurt a second time by the game: its saved damage is put on it again (the engine's damage
+    // exactly doubled, 18 of 18 times), and an engine taken to nothing leaves the car dead for good. So a stored car is
+    // made whole just before a car is asked for (`prepped`, what it was kept), the game's second hurt then lands on the
+    // damage it should have, and what is left over is put right by trial (`undoing`), like the damage given back.
+    struct Prep {
+        float engine, body;
+        ULONGLONG at;
+    };
+    std::map<uint64_t, Prep> prepped;
+    struct Undo {
+        Entity car;
+        float engine = 0, body = 0;
+        Trial trial[2];
+        ULONGLONG until = 0, try_at = 0;
+    };
+    std::map<uint64_t, Undo> undoing;
+    constexpr ULONGLONG kUndoMs = 6000;  // short: it must not undo a crash that comes after
 
     for (;;) {
-        bool swapping;
+        bool swapping, asking;
         {
             std::lock_guard<std::mutex> guard(hold::lock);
-            swapping = !hold::arrivals.empty() || GetTickCount64() - hold::asked_at < 3000;
+            asking = GetTickCount64() - hold::asked_at < 3000;
+            swapping = !hold::arrivals.empty() || asking;
         }
         apphook::ours = false;
         WAIT(swapping ? 0 : 100);  // short, so a repaired car is seen at once; every frame while a car is being swapped
@@ -366,8 +443,23 @@ void script() {
         }
         const Ped ped = PLAYER::PLAYER_PED_ID();
         if (!ped.valid()) continue;
+        {
+            const bool faded = CAM::IS_SCREEN_FADED_OUT() != 0;
+            if (faded != was_faded) say("event: the screen %s", faded ? "fades out" : "is back");
+            was_faded = faded;
+            const Vector3 here = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+            if (std::hypot(here.x - was_at.x, here.y - was_at.y) > 300.0f && (was_at.x || was_at.y)) {
+                say("event: you are moved %.0f m", std::hypot(here.x - was_at.x, here.y - was_at.y));
+            }
+            was_at = here;
+        }
         const long long clock = CLOCK::VI_GET_CLOCK_EPOCH_SECONDS();
         if (loading || clock < clock_before - kSlack) {
+            if (loading) {
+                // A loading screen: the cars of before are gone. (A clock that jumps back, a mission quit, keeps the cars that wait.)
+                waiting.clear(), pending.clear(), settling.clear(), undoing.clear(), prepped.clear();
+                health_of.clear(), height_of.clear();
+            }
             loading = false;
             if (free_repairs) price::search();
             ++run.id;
@@ -415,7 +507,26 @@ void script() {
             }
             for (const hold::Car& car : known) {
                 const bool there = ENTITY::DOES_ENTITY_EXIST(car.ref) != 0;
-                if (!car.stored && there) continue;
+                if (!car.stored && there) {
+                    // The script has it again (handed over): shown unless it waits to be put at its place. A script may switch
+                    // its collision back on while it is still invisible: a car that is there to bump into, and not to be seen.
+                    bool held_back = false;
+                    for (const auto& w : waiting) held_back |= w.car == car.ref;
+                    for (const auto& p : pending) held_back |= p.old == car.ref;
+                    {
+                        std::lock_guard<std::mutex> guard(hold::lock);  // just handed over, not yet seen to
+                        for (const hold::Arrival& a : hold::arrivals) held_back |= a.old == car.ref;
+                    }
+                    if (!held_back && hidden.erase({car.ref.a, car.ref.b})) {
+                        ENTITY::SET_ENTITY_VISIBLE(car.ref, TRUE);
+                        ENTITY::SET_ENTITY_COLLISION(car.ref, TRUE, TRUE, FALSE);
+                        ENTITY::SET_ENTITY_LOAD_COLLISION_FLAG(car.ref, TRUE);
+                        ENTITY::FREEZE_ENTITY_POSITION(car.ref, TRUE);  // until the ground is there
+                        settling.push_back({car.ref, now + 60000});
+                        say("hold: car %llx is the script's again and not waiting: shown", car.ref.b);
+                    }
+                    continue;
+                }
                 if (!there || look_at(car.ref, 0).destroyed) {
                     // A wreck is not handed back: the game's new, repaired car is what comes then.
                     say("hold: %s car of model %llx, %llx, is %s", car.stored ? "stored" : "followed", car.model, car.ref.b,
@@ -436,13 +547,7 @@ void script() {
                     ENTITY::FREEZE_ENTITY_POSITION(car.ref, TRUE);
                     ENTITY::SET_ENTITY_VISIBLE(car.ref, FALSE);
                     ENTITY::SET_ENTITY_COLLISION(car.ref, FALSE, FALSE, FALSE);
-                    say("hold: car of model %llx put away", car.model);
-                    // Told now: the game's repair of a car handed back may be run before the next pass.
-                    const uint64_t skeleton = dents_on ? dents::skeleton_of(car.ref) : 0;
-                    std::lock_guard<std::mutex> guard(hold::lock);
-                    for (hold::Car& kept : hold::cars) {
-                        if (kept.ref == car.ref) kept.skeleton = skeleton;
-                    }
+                    say("hold: car of model %llx put away; %s", car.model, tyres_of(car.ref).c_str());
                 }
             }
         }
@@ -455,12 +560,149 @@ void script() {
             }
             size_t n = 0;
             for (const hold::Car& car : followed) {
-                if (n == std::size(hold::kept) || !ENTITY::DOES_ENTITY_EXIST(car.ref)) continue;
-                hold::kept[n++] = hold::struct_of(static_cast<uint8_t*>(getGameBase()), car.ref);
+                if (!ENTITY::DOES_ENTITY_EXIST(car.ref)) {
+                    health_of.erase(car.ref.b), height_of.erase(car.ref.b), prepped.erase(car.ref.b), undoing.erase(car.ref.b);
+                    continue;
+                }
+                if (n < std::size(hold::kept)) hold::kept[n++] = hold::struct_of(static_cast<uint8_t*>(getGameBase()), car.ref);
+                // Who hurts a car the mod is not looking at is not known: say when, and where it stands.
+                const float engine = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(car.ref), body = VEHICLE::GET_VEHICLE_BODY_HEALTH(car.ref);
+                auto& was = health_of.try_emplace(car.ref.b, engine, body).first->second;
+                const Vector3 there = ENTITY::GET_ENTITY_COORDS(car.ref, TRUE);
+                float& was_z = height_of.try_emplace(car.ref.b, there.z).first->second;
+                if (car.prepared_at) {  // made whole by hold.h when a car was asked for: `was` is what it was
+                    {
+                        std::lock_guard<std::mutex> guard(hold::lock);
+                        for (hold::Car& one : hold::cars) {
+                            if (one.ref == car.ref) one.prepared_at = 0;
+                        }
+                    }
+                    if (!undoing.count(car.ref.b)) {
+                        prepped[car.ref.b] = {was.first, was.second, car.prepared_at};
+                        say("hold: car %llx made whole when a car was asked for (it was engine %.2f, body %.2f)", car.ref.b, was.first, was.second);
+                    }
+                }
+                const bool ours_now = prepped.count(car.ref.b) || undoing.count(car.ref.b);  // not hurt, put so
+                if (const auto p = prepped.find(car.ref.b); p != prepped.end()) {
+                    if (!car.stored && car.kept_until > now) {  // handed over: the game's second hurt follows
+                        Undo& u = undoing[car.ref.b];
+                        u.car = car.ref;
+                        u.engine = p->second.engine;
+                        u.body = p->second.body;
+                        u.until = now + kUndoMs;
+                        u.try_at = now + 1500;  // after the game's hurt
+                        say("hold: car %llx handed over: to be put to engine %.2f, body %.2f; %s", car.ref.b, u.engine, u.body, tyres_of(car.ref).c_str());
+                        prepped.erase(p);
+                    } else if (!asking && now - p->second.at > 4000) {  // not the one asked for
+                        Undo& u = undoing[car.ref.b];
+                        u.car = car.ref;
+                        u.engine = p->second.engine;
+                        u.body = p->second.body;
+                        u.until = now + kUndoMs;
+                        say("hold: car %llx not asked for: put back to engine %.2f, body %.2f", car.ref.b, u.engine, u.body);
+                        prepped.erase(p);
+                    }
+                }
+                const bool hurt_now = !ours_now && (engine < was.first - 0.05f || body < was.second - 0.05f);
+                if (hurt_now) {
+                    const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+                    say("hold: followed car %llx of model %llx hurt: engine %.2f -> %.2f, body %.2f -> %.2f; %s, %.0f m from you",
+                        car.ref.b, car.model, was.first, engine, was.second, body,
+                        hidden.count({car.ref.a, car.ref.b}) ? "put away" : "standing", std::hypot(there.x - me.x, there.y - me.y));
+                    float nearest = 1e9f;
+                    for (const hold::Car& other : followed) {
+                        if (other.ref == car.ref || !ENTITY::DOES_ENTITY_EXIST(other.ref)) continue;
+                        const Vector3 o = ENTITY::GET_ENTITY_COORDS(other.ref, TRUE);
+                        nearest = std::min(nearest, std::hypot(std::hypot(there.x - o.x, there.y - o.y), there.z - o.z));
+                    }
+                    say("hold:   height %.1f -> %.1f, speed %.1f, in the air %d, %.1f m above ground, ground %s, nearest other followed car %.1f m",
+                        was_z, there.z, ENTITY::GET_ENTITY_SPEED(car.ref), ENTITY::IS_ENTITY_IN_AIR(car.ref) != 0,
+                        ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(car.ref, TRUE),
+                        ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(car.ref) ? "loaded" : "not loaded", nearest);
+                    say("hold:   on fire %d, in water %d (%.2f under), visible %d, tank %.2f, entity health %d",
+                        FIRE::IS_ENTITY_ON_FIRE(car.ref) != 0, ENTITY::IS_ENTITY_IN_WATER(car.ref) != 0,
+                        ENTITY::GET_ENTITY_SUBMERGED_LEVEL(car.ref), ENTITY::IS_ENTITY_VISIBLE(car.ref) != 0,
+                        VEHICLE::GET_VEHICLE_PETROL_TANK_HEALTH(car.ref), ENTITY::GET_ENTITY_HEALTH(car.ref));
+                }
+                was_z = there.z;
+                if (!prepped.count(car.ref.b)) was = {engine, body};
+                // The game's repair job knows a car by its skeleton. A wreck has none here: the app's repair of it is run.
+                const uint64_t cells[2] = {car.ref.a, car.ref.b};
+                const uint64_t skeleton = dents_on && !apphook::wrecked(cells) ? dents::skeleton_of(car.ref) : 0;
+                std::lock_guard<std::mutex> guard(hold::lock);
+                for (hold::Car& one : hold::cars) {
+                    if (one.ref == car.ref) one.skeleton = skeleton;
+                }
             }
             while (n < std::size(hold::kept)) hold::kept[n++] = 0;
         }
+        for (auto it = undoing.begin(); it != undoing.end();) {
+            Undo& u = it->second;
+            if (!ENTITY::DOES_ENTITY_EXIST(u.car) || now >= u.until) {
+                it = undoing.erase(it);
+                continue;
+            }
+            const float engine = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(u.car), body = VEHICLE::GET_VEHICLE_BODY_HEALTH(u.car);
+            const bool engine_low = std::fabs(u.engine - engine) > 0.02f, body_low = std::fabs(u.body - body) > 0.02f;
+            if (!engine_low && !body_low) {
+                say("hold: the car's health is as it was: engine %.2f, body %.2f", engine, body);
+                it = undoing.erase(it);
+                continue;
+            }
+            if (now >= u.try_at) {
+                if (engine_low) VEHICLE::SET_VEHICLE_ENGINE_HEALTH(u.car, 1 - next_damage(u.trial[0], u.engine, engine));
+                if (body_low) VEHICLE::SET_VEHICLE_BODY_HEALTH(u.car, 1 - next_damage(u.trial[1], u.body, body));
+                u.try_at = now + 300;  // a setter takes effect after the frame it is called in
+                say("hold: putting the car's health back: engine %.2f (now %.2f), body %.2f (now %.2f)", u.engine, engine, u.body, body);
+            }
+            ++it;
+        }
 
+        for (auto it = waiting.begin(); it != waiting.end();) {
+            bool stored = false;
+            {
+                std::lock_guard<std::mutex> guard(hold::lock);
+                for (const hold::Car& car : hold::cars) stored |= car.ref == it->car && car.stored;
+            }
+            if (!ENTITY::DOES_ENTITY_EXIST(it->car) || stored) {
+                it = waiting.erase(it);  // gone, or put away again by the script
+                continue;
+            }
+            const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+            const Vector3 here = ENTITY::GET_ENTITY_COORDS(it->car, TRUE);
+            const bool near_place = std::hypot(it->where.x - me.x, it->where.y - me.y) < kNearby;
+            // The car stands where it was left, which need not be the place the game made its new car at: near it, it is shown
+            // where it stands (the ground there is loaded, the player is there).
+            const bool near_car = std::hypot(here.x - me.x, here.y - me.y) < kNearby;
+            if (!near_place && !near_car) {
+                if (now >= it->told + 5000) {
+                    it->told = now;
+                    say("hold: a car waits: place %.0f,%.0f, it stands at %.0f,%.0f, you at %.0f,%.0f", it->where.x, it->where.y, here.x, here.y, me.x, me.y);
+                }
+                ++it;
+                continue;
+            }
+            if (near_place) {
+                say("hold: you are near the place of a waiting car: put there");
+                place(it->car, it->where, it->turned, now);
+            } else {
+                say("hold: you are near a waiting car, not near its place: shown where it stands");
+                place(it->car, here, ENTITY::GET_ENTITY_ROTATION(it->car, 2), now);
+            }
+            it = waiting.erase(it);
+        }
+        for (auto it = settling.begin(); it != settling.end();) {
+            const bool exists = ENTITY::DOES_ENTITY_EXIST(it->first) != 0;
+            if (exists && !ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(it->first) && now < it->second) {
+                ++it;
+                continue;
+            }
+            if (exists) {
+                ENTITY::FREEZE_ENTITY_POSITION(it->first, FALSE);
+                say("hold: the ground is there, a car let go");
+            }
+            it = settling.erase(it);
+        }
         // A script was handed a stored car in place of a new one (hold.h): it is moved there, and the new one goes.
         {
             std::vector<hold::Arrival> swaps;
@@ -479,15 +721,29 @@ void script() {
                 remove_car(a.made);  // first, so the two are never inside each other
                 doomed = a.made;
                 doomed_until = now + 10000;
-                ENTITY::SET_ENTITY_COORDS_NO_OFFSET(old, where, FALSE, FALSE, TRUE, 0.0f);
-                ENTITY::SET_ENTITY_ROTATION(old, turned, 2, TRUE);
-                ENTITY::SET_ENTITY_VELOCITY(old, Vector3{});
-                ENTITY::SET_ENTITY_COLLISION(old, TRUE, TRUE, FALSE);
-                ENTITY::SET_ENTITY_VISIBLE(old, TRUE);
-                ENTITY::FREEZE_ENTITY_POSITION(old, FALSE);
-                hidden.erase({old.a, old.b});
-                say("hold: the stored car brought back");
+                pending.push_back({old, a.made, where, turned, now});
             }
+        }
+        // The stored car is put there only once the new car is gone: it is made at that very spot, and two cars in one place
+        // is a crash (the sound, the glass).
+        for (auto it = pending.begin(); it != pending.end();) {
+            if (ENTITY::DOES_ENTITY_EXIST(it->made) && now < it->at + 3000) {
+                ++it;
+                continue;
+            }
+            const Entity old = it->old;
+            const Vector3 where = it->where, turned = it->turned;
+            it = pending.erase(it);
+            if (!ENTITY::DOES_ENTITY_EXIST(old)) continue;
+            for (auto w = waiting.begin(); w != waiting.end();) w = w->car == old ? waiting.erase(w) : w + 1;
+            const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+            const float away = std::hypot(where.x - me.x, where.y - me.y);
+            if (away >= kNearby) {
+                waiting.push_back({old, where, turned});
+                say("hold: the stored car's place (%.0f,%.0f) is %.0f m from you: it waits, put away", where.x, where.y, away);
+                continue;
+            }
+            place(old, where, turned, now);
         }
 
         // ---- The phone.
@@ -728,7 +984,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         scriptRegister(module, script);
     } else if (reason == DLL_PROCESS_DETACH) {
         scriptUnregister(module);
-    apphook::remove();
+        apphook::remove();
     }
     return TRUE;
 }

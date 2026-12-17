@@ -137,6 +137,17 @@ int main() {
         lowest = std::min(lowest, engine);
     }
     assert(std::fabs(engine - 0.53f) <= 0.01f && lowest >= 0.52f);
+    // Raised: a car the game hurt a second time is put back to what it was, from reading nothing (engine 0) or a little.
+    for (const float scale : {0.2f, 1.17f, 1.0f}) {
+        for (const float from : {0.0f, 0.3f}) {
+            for (const float want : {0.19f, 0.6f, 0.9f}) {
+                Trial raise;
+                float now = from;
+                for (int i = 0; i < 12; ++i) now = std::max(0.0f, 1 - next_damage(raise, want, now) / scale);
+                assert(std::fabs(now - want) <= 0.01f);
+            }
+        }
+    }
     Trial whole{0.05f};
     assert(next_damage(whole, 1.0f, 0.75f) == 0.0f);  // wanted whole again
 

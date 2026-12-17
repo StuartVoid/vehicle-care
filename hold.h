@@ -43,6 +43,8 @@ struct Car {
     bool stored = false;  // the scripts think it deleted
     ULONGLONG kept_until = 0;  // handed back: not repaired until then
     uint64_t skeleton = 0;     // and its skeleton, for the game's repair
+    ULONGLONG new_until = 0;   // just made by the game: its script sets it up until then
+    ULONGLONG prepared_at = 0;  // made whole when a car was asked for (the mod's pass keeps what it was)
 };
 inline std::vector<Car> cars;
 // A stored car handed to a script in place of a new one, for the mod's pass to move there.
@@ -59,24 +61,27 @@ inline std::atomic<unsigned> asks{0};
 inline std::atomic<ULONGLONG> asked_at{0};
 
 // The app has the game repair the car it is handed: dents, parts and lights. That repair (0x5DB04C0, build 1.0.2.1; a
-// job runs it for each car queued to be fixed) is not run for the held car. It is told by its skeleton, found as the
-// repair itself finds it.
+// job runs it for each car queued to be fixed) is not run for a followed car (guards). It is told by its skeleton, found
+// as the repair itself finds it.
 using Fix = void (*)(void*);
 using Drawable = uint64_t (*)(uint64_t);
 inline Fix original_fix;
 inline Drawable drawable_of;
-inline std::atomic<ULONGLONG> kept_until{0};  // some car is guarded until then; 0 ends all guarding
 
-// Under `lock`. Each car has its own time: a second one is handed back under a second after the first.
+// Under `lock`. A followed car is not repaired by scripts, however long it stands: the app delivers one still in the
+// world as it is, moved and repaired, with no create and so no new hand-over. The one the player sits in may be (a gas
+// station, a mod shop), and one the game has only just made, which its script sets up; one handed back just now is
+// kept even so.
+inline bool guards(const Car& car, ULONGLONG now) { return now < car.kept_until || (car.ref != sat && now >= car.new_until); }
 inline bool guarded(const Entity& ref, ULONGLONG now) {
     for (const Car& car : cars) {
-        if (car.ref == ref && now < car.kept_until) return true;
+        if (car.ref == ref && guards(car, now)) return true;
     }
     return false;
 }
 inline bool guarded_skeleton(uint64_t skeleton, ULONGLONG now) {
     for (const Car& car : cars) {
-        if (skeleton && car.skeleton == skeleton && now < car.kept_until) return true;
+        if (skeleton && car.skeleton == skeleton && guards(car, now)) return true;
     }
     return false;
 }
@@ -91,11 +96,11 @@ inline uint64_t skeleton_of_fixed(void* self) {
 }
 
 inline void on_fix(void* self) {
-    if (GetTickCount64() < kept_until) {
+    {
         const uint64_t skeleton = skeleton_of_fixed(self);
         std::lock_guard<std::mutex> guard(lock);
         if (guarded_skeleton(skeleton, GetTickCount64())) {
-            if (note) note("hold: the game's repair of the held car skipped");
+            if (note) note("hold: the game's repair of a followed car skipped");
             return;
         }
     }
@@ -103,43 +108,53 @@ inline void on_fix(void* self) {
 }
 
 // The app also sets the car it is handed to full health, mends its tyres and asks the game to repair it (engine,
-// tyres, lights), by script natives. Those calls are not made for the held car. A reference is the first two cells of each.
+// tyres, lights), by script natives. Those calls are not made for a followed car (guards), unless it is a wreck, which the
+// app repairs for its fee. The mod's own calls are made. A reference is the first two cells of each.
 struct Mend {
     uint64_t id;
     const char* name;
     apphook::Handler original;
-    bool told;
+    uint64_t told;  // the car whose skip was last logged
 };
-inline Mend mends[] = {{0x74B9AB107423A466ull, "engine health", nullptr, false},
-                       {0x0D73985FAA33551Bull, "body health", nullptr, false},
-                       {0x1C4136B3954D6E71ull, "petrol tank health", nullptr, false},
-                       {0xE96DF8FD94B93678ull, "tyre", nullptr, false},
-                       {0x562E51A9867EED7Dull, "full repair", nullptr, false},
-                       {0xE645C63385285F13ull, "repair request", nullptr, false}};
+inline Mend mends[] = {{0x74B9AB107423A466ull, "engine health", nullptr, 0},
+                       {0x0D73985FAA33551Bull, "body health", nullptr, 0},
+                       {0x1C4136B3954D6E71ull, "petrol tank health", nullptr, 0},
+                       {0xE96DF8FD94B93678ull, "tyre", nullptr, 0},
+                       {0x562E51A9867EED7Dull, "full repair", nullptr, 0},
+                       {0xE645C63385285F13ull, "repair request", nullptr, 0}};
+constexpr int kMends = 6;
 
 template <int I>
 void on_mend(apphook::Call* call) {
     Mend& m = mends[I];
-    if (call->argc >= 2 && GetTickCount64() < kept_until) {
-        std::lock_guard<std::mutex> guard(lock);
-        if (guarded(Entity{call->args[0], call->args[1]}, GetTickCount64())) {
-            if (note && !m.told) {
+    if (call->argc >= 2 && !bypass && !apphook::ours) {
+        const uint64_t car[2] = {call->args[0], call->args[1]};
+        bool skip;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            skip = guarded(Entity{car[0], car[1]}, GetTickCount64());
+        }
+        // Outside the lock: it calls natives.
+        const bool refused = skip && !apphook::wrecked(car);
+        if (refused) {
+            if (note && m.told != car[1]) {
                 char line[120];
-                std::snprintf(line, sizeof line, "hold: a script's %s of the held car skipped", m.name);
+                std::snprintf(line, sizeof line, "hold: a script's %s of a followed car skipped: %llx", m.name,
+                              static_cast<unsigned long long>(car[1]));
                 note(line);
             }
-            m.told = true;
+            m.told = car[1];
             return;
         }
     }
     m.original(call);
 }
 
-// How many of the six are hooked.
+// How many of them are hooked.
 inline int install_mends(const uint8_t* base) {
     void (*const hooks[])(apphook::Call*) = {&on_mend<0>, &on_mend<1>, &on_mend<2>, &on_mend<3>, &on_mend<4>, &on_mend<5>};
     int hooked = 0;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kMends; ++i) {
         void* at = apphook::find(base, mends[i].id);
         if (at && MH_CreateHook(at, reinterpret_cast<void*>(hooks[i]), reinterpret_cast<void**>(&mends[i].original)) == MH_OK &&
             MH_EnableHook(at) == MH_OK) {
@@ -331,6 +346,20 @@ inline uint64_t model_of(const Entity& ref) {
     return model;
 }
 
+// The car handed over is made whole, by the setters' own handlers, just before it is written: the game puts its saved damage
+// on the car it hands over once more, and an engine taken to nothing that way leaves the car dead for good. Made whole, the
+// saved damage lands on a clean car, which is what it was. The mod's pass puts the health to what it was after, to be sure.
+// Never under `lock`: the handlers take the game's lock.
+inline void make_whole(const Entity& ref) {
+    const uint32_t one = 0x3F800000;  // 1.0f
+    for (int i = 0; i < 2; ++i) {  // engine, body
+        if (!mends[i].original) continue;
+        uint64_t args[3] = {ref.a, ref.b, one}, ret = 0;
+        apphook::Call call{args, &ret, 3, 0};
+        mends[i].original(&call);
+    }
+}
+
 // The car to write for a car asked for, in place of the one made: a stored one of its model. False: the script gets the
 // new car, as the game has it.
 inline bool swap_for(const void* from, Entity* old) {
@@ -350,9 +379,10 @@ inline bool swap_for(const void* from, Entity* old) {
         say(car.ref == taken ? "not handed over, sat in: %llx, there %llu" : "not handed over: %llx, there %llu", car.ref.b,
             model_of(car.ref) == model);
     }
-    std::lock_guard<std::mutex> guard(lock);
+    std::unique_lock<std::mutex> guard(lock);
     if (!old->valid()) {
         cars.push_back({made});
+        cars.back().new_until = GetTickCount64() + 10000;
         say("a car of model %llx is made, none stored like it", model, 0);
         return false;
     }
@@ -361,11 +391,13 @@ inline bool swap_for(const void* from, Entity* old) {
         if (car.ref != *old) continue;
         car.stored = false;
         car.kept_until = until;
+        if (mends[0].original && mends[1].original) car.prepared_at = GetTickCount64();  // the mod's pass keeps what it was
     }
-    for (auto& m : mends) m.told = false;
-    kept_until = until;
+    for (auto& m : mends) m.told = 0;
     arrivals.push_back({made, *old});
     say("a car of model %llx is asked for: the stored one handed over", model, 0);
+    guard.unlock();
+    make_whole(*old);
     return true;
 }
 

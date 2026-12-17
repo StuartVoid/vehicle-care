@@ -25,8 +25,23 @@ int main() {
     hold::cars = {{kept, 9, true}};
     hold::on_write(at, &made, sizeof made);  // not asked for
     assert(written == made && hold::arrivals.empty());
+    // The car handed over is made whole (engine and body to 1.0) as it is written, and only that one.
+    static int set_engine = 0, set_body = 0;
+    static uint64_t whole_for = 0;
+    hold::mends[0].original = [](apphook::Call* c) {
+        ++set_engine;
+        whole_for = c->args[1];
+        float v;
+        const uint32_t bits = static_cast<uint32_t>(c->args[2]);
+        std::memcpy(&v, &bits, sizeof v);
+        assert(v == 1.0f);
+    };
+    hold::mends[1].original = [](apphook::Call*) { ++set_body; };
+    hold::cars.push_back({Entity{0x803, 7}, 8, true});  // another stored car, of another model: left alone
     hold::asked[0] = at;
     hold::on_write(at, &made, sizeof made);
+    assert(set_engine == 1 && set_body == 1 && whole_for == kept.b && hold::cars[0].prepared_at && !hold::cars[1].prepared_at);
+    hold::cars.pop_back();
     assert(written == kept && !hold::asked[0] && !hold::cars[0].stored);
     assert(hold::arrivals.size() == 1 && hold::arrivals[0].made == made && hold::arrivals[0].old == kept);
     // The one the player sits in is not handed over; nor is one that is gone. The new car is then followed.
@@ -71,20 +86,17 @@ int main() {
     uint64_t both[2] = {0x901, 1};
     apphook::Call by_value{both, nullptr, 2, 0};
     hold::on_let<4>(&by_value);
-    // With the phone out a wreck reads as wholly damaged; a car that runs, and the mod itself, are told the truth.
-    static int health = 0x3F800000, died = 0, runs = 1;
+    // With the phone out a wreck reads as wholly damaged; a car that is only damaged, and the mod itself, are told the truth.
+    static int health = 0x3E3D70A4, died = 0;  // 0.185: badly damaged, not destroyed
     apphook::dead = [](apphook::Call* c) { *c->ret = died; };
     apphook::engine_health = [](apphook::Call* c) { *c->ret = health; };
-    apphook::driveable = [](apphook::Call* c) { *c->ret = runs; };
     static uint64_t said, car[2] = {0x901, 1};
     apphook::checks[0].original = [](apphook::Call* c) { *c->ret = 7; };
     apphook::Call read{car, &said, 2, 1};
     const auto reads = [&] { apphook::answer<0>(&read); return said; };
     apphook::phone = true;
     assert(reads() == 7);
-    runs = 0;
-    assert(reads() == apphook::kWhole);
-    runs = 1, died = 1;
+    died = 1;
     assert(reads() == apphook::kWhole);
     died = 0, health = 0;
     assert(reads() == apphook::kWhole);
@@ -92,12 +104,16 @@ int main() {
     assert(reads() == 7);
     apphook::ours = false, apphook::phone = false;
     assert(reads() == 7);
-    // Two cars handed back one after the other are both guarded, each for its own time.
-    const Entity first{1, 2}, second{3, 4};
-    hold::cars = {{first, 0, false, 100, 7}, {second, 0, false, 200, 8}};
-    assert(hold::guarded(first, 50) && hold::guarded(second, 50));
-    assert(!hold::guarded(first, 150) && hold::guarded(second, 150));
-    assert(hold::guarded_skeleton(7, 50) && hold::guarded_skeleton(8, 50) && !hold::guarded_skeleton(0, 50));
+    // A followed car is not repaired by scripts while it stands, however long: the app delivers one still in the world
+    // with no create. The one sat in may be, unless just handed back; so may one just made, which its script sets up.
+    const Entity first{1, 2}, second{3, 4}, fresh{5, 6};
+    hold::cars = {{first, 0, false, 100, 7}, {second, 0, false, 200, 8}, {fresh, 0, false, 0, 9, 300}};
+    hold::sat = first;
+    assert(hold::guarded(first, 50) && !hold::guarded(first, 150) && !hold::guarded_skeleton(7, 150));
+    hold::sat = {};
+    assert(hold::guarded(first, 150) && hold::guarded_skeleton(7, 150) && hold::guarded(second, 500));
+    assert(!hold::guarded(fresh, 250) && !hold::guarded_skeleton(9, 250) && hold::guarded(fresh, 350));
+    assert(!hold::guarded(Entity{9, 9}, 50) && !hold::guarded_skeleton(0, 50));
     // The game's removal of a followed car is not run; another's is, and the mod's own, and any while loading.
     static int removals = 0;
     hold::original_remove = [](uintptr_t, uint64_t, uint64_t, uint64_t) -> uint64_t { return ++removals, 1; };
