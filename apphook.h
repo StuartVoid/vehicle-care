@@ -1,12 +1,12 @@
-// The delivery app is told a car has no damage, so it offers its own "Request" (no repair) in place of "Repair": it
-// reads body health and three unnamed damage amounts. That script does more than the app (a gas station's repair was
-// greyed out), so it is told this only with the phone out. Every other script, and the mod's own reads (`ours`), get the
-// truth.
+// A wrecked car's repair costs the most it can. The delivery app's card works the fee out from four damage readings,
+// which stay low on a burnt car, so with the phone out a wreck reads as wholly damaged. Only a wreck: every other car,
+// and the mod's own reads (`ours`), get the truth.
 #pragma once
 #include <windows.h>
 
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include "MinHook.h"
 #include "care.h"
@@ -22,18 +22,20 @@ using Handler = void (*)(Call*);
 
 inline bool ours = false;
 inline bool phone = false;  // the player has the phone out, or had it a moment ago
-constexpr uint32_t kApp = 0x5b5eeffe;  // the app script's name hash
-inline Handler script_name;  // GET_HASH_OF_THIS_SCRIPT_NAME, never hooked
+// GET_VEHICLE_ENGINE_HEALTH, IS_ENTITY_DEAD and IS_VEHICLE_DRIVEABLE, never hooked.
+inline Handler engine_health, dead, driveable;
+inline void (*note)(const char* line) = nullptr;
 
+constexpr uint64_t kWhole = 0x3F800000;  // 1.0f
 struct Check {
     uint64_t id;
-    float healthy;
     Handler original;
 };
-inline Check checks[] = {{0xC26C7E69CF94CBB1ull, 0.0f},
-                         {0xB682036E53B403BEull, 0.0f},
-                         {0xC2A9EC39C422A806ull, 0.0f},
-                         {0x81CC3E91BDEEC47Aull, 1.0f}};  // GET_VEHICLE_BODY_HEALTH
+inline Check checks[] = {{0xC26C7E69CF94CBB1ull, nullptr},   // _GET_VEHICLE_ENGINE_DAMAGE_LEVEL
+                         {0xC2A9EC39C422A806ull, nullptr},   // _GET_VEHICLE_BODY_DAMAGE_LEVEL
+                         {0xB682036E53B403BEull, nullptr},   // an unnamed damage amount, the one that weighs most
+                         {0x93C629215C54A852ull, nullptr}};  // _GET_VEHICLE_PART_GROUP_DAMAGE
+constexpr int kChecks = static_cast<int>(sizeof checks / sizeof checks[0]);
 
 template <class T>
 T read(const uint8_t* at) {
@@ -85,32 +87,43 @@ inline void* find(const uint8_t* base, uint64_t wanted) {
     return out;
 }
 
-inline uint32_t asking_script() {
-    uint64_t cells[4] = {};
-    Call asking{cells, cells, 0, 1};
-    if (script_name) script_name(&asking);
-    return static_cast<uint32_t>(cells[0]);
+// A car's reference is the two cells at `car`.
+inline bool wrecked(const uint64_t* car) {
+    uint64_t args[4] = {car[0], car[1], 0, 0}, said[4] = {};
+    const auto ask = [&](Handler native, int argc) {
+        args[0] = car[0], args[1] = car[1], args[2] = args[3] = 0, said[0] = 0;
+        Call asking{args, said, argc, 1};
+        native(&asking);
+        return static_cast<uint32_t>(said[0]);
+    };
+    if (!dead || !engine_health || !driveable) return false;
+    if (ask(dead, 2) & 0xFF) return true;
+    const uint32_t bits = ask(engine_health, 2);
+    float health = 0;
+    std::memcpy(&health, &bits, sizeof health);
+    return health <= 0 || !(ask(driveable, 4) & 0xFF);
 }
 
 template <int I>
 void answer(Call* call) {
-    Check& check = checks[I];
-    check.original(call);
-    if (ours || !phone || !call->ret) return;
-    if (asking_script() != kApp) return;
-    uint64_t cell = 0;
-    std::memcpy(&cell, &check.healthy, sizeof check.healthy);
-    *call->ret = cell;
+    // Read before the call: a native may answer into its own arguments.
+    const bool asked = !ours && phone && call->argc >= 2;
+    const uint64_t car[2] = {asked ? call->args[0] : 0, asked ? call->args[1] : 0};
+    checks[I].original(call);
+    if (!asked || !car[0] || !call->ret || !wrecked(car)) return;
+    *call->ret = kWhole;
+    static uint64_t told = 0;
+    if (note && told != car[1]) {
+        told = car[1];
+        note("price: a wreck reads as wholly damaged");
+    }
 }
 
-// How many of the four are hooked.
-inline int install(const uint8_t* base) {
-    const MH_STATUS started = MH_Initialize();  // the tag watcher may have started it already
-    if (started != MH_OK && started != MH_ERROR_ALREADY_INITIALIZED) return 0;
-    script_name = reinterpret_cast<Handler>(find(base, 0xA3D9B69F43D36D80ull));
-    void (*const hooks[])(Call*) = {&answer<0>, &answer<1>, &answer<2>, &answer<3>};
+template <int... I>
+int hook_checks(const uint8_t* base, std::integer_sequence<int, I...>) {
+    void (*const hooks[])(Call*) = {&answer<I>...};
     int hooked = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kChecks; ++i) {
         void* at = find(base, checks[i].id);
         if (at && MH_CreateHook(at, reinterpret_cast<void*>(hooks[i]), reinterpret_cast<void**>(&checks[i].original)) == MH_OK &&
             MH_EnableHook(at) == MH_OK) {
@@ -118,6 +131,16 @@ inline int install(const uint8_t* base) {
         }
     }
     return hooked;
+}
+
+// How many of the checks are hooked.
+inline int install(const uint8_t* base) {
+    const MH_STATUS started = MH_Initialize();  // the tag watcher may have started it already
+    if (started != MH_OK && started != MH_ERROR_ALREADY_INITIALIZED) return 0;
+    engine_health = reinterpret_cast<Handler>(find(base, 0xBC4DDF7E6F240053ull));
+    dead = reinterpret_cast<Handler>(find(base, 0x18AFB44582A4E077ull));
+    driveable = reinterpret_cast<Handler>(find(base, 0xF09D8C864792D64Eull));
+    return hook_checks(base, std::make_integer_sequence<int, kChecks>{});
 }
 
 // ---- The player's own cars -------------------------------------------------

@@ -1,16 +1,18 @@
 # vehicle-care
 
-A ViceHook plugin: cars keep their damage and fuel between deliveries and saves.
+A ViceHook plugin: cars keep their damage and fuel between deliveries, garages and saves.
 
 It watches the car you are in, or were last in, and remembers its condition. When that car comes back as a new one
-(delivered by phone, or after loading a save), it gets back no more than what it had. While you stay with a car
-nothing is held: damage, gas stations and body shops work as usual.
+(delivered by phone, taken from a garage, or after loading a save), it gets back no more than what it had. While you
+sit in a car nothing is held: gas stations and body shops work as usual.
 
-- **Damage:** engine, body and fuel tank health, broken glass, burst tyres and missing doors.
-- **Dents:** the shape of the body is kept too (Xbox Series build 1.0.2.1 only), in `vehicle-care-dents.bin`. It is
-  given back a few seconds after the car appears, so the car shows repaired for that moment.
-- **The delivery app:** no "Repair". A damaged car is offered as "Request", at the normal price, and comes with the
-  condition it was left in. This is so while `keep_damage` is 1.
+- **The same car back** (`hold_old_car=1`, Xbox Series build 1.0.2.1): a car asked for in the delivery app or taken
+  from a garage is the one you left, dents and parts included. The game's own delete of it is not run, and the car is
+  handed back in place of the new one. While you are not sitting in it, scripts cannot repair it.
+- **Damage:** engine, body and fuel tank health, broken glass, burst tyres and missing doors are given back to a car
+  the game made anew (`restore_damage`).
+- **The delivery app's price:** no repair charge, only the base rate and delivery. A damaged car next to you is
+  "Currently unavailable", like an undamaged one. A wreck pays the game's full repair fee and is repaired.
 - **A lost hood:** the game's own repair does not draw it again. The plugin takes the hood off and fits it again
   as soon as it sees the repair.
 - **Fuel:** never more than it had. Saves, deliveries and repairs add none; gas stations work as usual.
@@ -19,22 +21,21 @@ nothing is held: damage, gas stations and body shops work as usual.
 
 ## Limits
 
-- Dents are kept for the newest few conditions of a model only; an older save gets the damage without the dent. Parts
-  that came off or were bent (headlights, radiator fan, loose panels) are not put back as they were.
-- A burst tyre comes back looking and driving whole: only the game's record of it says burst.
+- The same car back is for one game session. After a load or a restart of the game the car is a new one, and gets its
+  condition back but not its dents (`restore_dents=1` writes them back, not reliably) or bent parts.
+- Two cars of one model cannot be told apart: the held one answers for both.
+- A burst tyre given back to a new car looks and drives whole: only the game's record of it says burst.
 - The app does not say "Refuel" for an empty car; it says "Request".
 - A delivered or loaded car gets its condition back as you walk up (within 200 m), once the game has tagged it as
   yours; otherwise once you get into it.
-- A car is told apart by its model, and by its in-game reference while that lasts. Two cars of the same model can be
-  mixed up after a load.
 - The cash is written in the game's memory, on Xbox Series build 1.0.2.1 only. On any other build, or if the balance
   does not read as the game counts it, charges are left as they are.
 - Loading an older save and playing on replaces what was recorded after it, so a newer save loaded afterwards may
   get the older branch's condition.
+- The `delivery_price` and `gas_can` settings some launchers write are not read.
 - While a `record` setting is 1, what a crash changes in the game's records of the car is written to
   `vehicle-care-probe.txt`. If `vehicle-care-find.txt` is there too (lines of `name hexbytes`, taken from a save),
-  memory is searched for those patterns, once in play and with the phone out. This is for
-  working out how to read the delivery app's registered vehicles; that does not work yet.
+  memory is searched for those patterns, once in play and with the phone out.
 
 ## Install
 
@@ -43,8 +44,8 @@ Needs [ViceHook](https://github.com/0x000NULL/vicehook) in the game folder. Put 
 
 | File in `mods` | What it is |
 | --- | --- |
-| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price`, `ignore_models` (rentals that keep nothing; the e-scooter by default) |
-| `vehicle-care.txt` | What is remembered of each car; delete it to forget |
+| `vehicle-care.ini` | `keep_damage`, `keep_fuel` (1 or 0), `refuel_price`, `hold_old_car` (0; 1 hands back the same car, see above), `restore_damage` (1: a car made anew gets its engine, tyres, windows, doors and fuel back), `restore_dents` (0) |
+| `vehicle-care.txt`, `vehicle-care-shape.bin` | What is remembered of each car; delete them to forget |
 | `vehicle-care.log` | What the plugin did |
 
 ## Build
