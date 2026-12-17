@@ -21,10 +21,8 @@
 #include "shape.h"
 #include "hold.h"
 #include "main.h"
-#include "money.h"
 #include "natives.h"
 #include "price.h"
-#include "probe.h"
 
 namespace {
 
@@ -44,8 +42,10 @@ constexpr int kHoodOffMs = 100;
 
 std::string g_dir;
 Keep g_keep;
-int g_refuel_price = 20;  // for the tenth of a tank a car brought empty gets; 0: free
-bool g_record = false;  // the dent and registered-vehicle recordings (probe.h)
+// Xbox Series build 1.0.2.1, the one every address and script byte here is of.
+constexpr uint32_t kBuild = 1794606036;
+constexpr float kLeastTank = 0.004f;  // of the tank: what is always left, so the game never sees an empty one
+int g_refuel_price = 20;  // what the app's Refuel card charges for a tenth of a tank; 0: no Refuel card
 std::map<uint64_t, std::vector<Entry>> g_saved;  // by model
 
 void say(const char* format, ...) {
@@ -220,7 +220,7 @@ void give(Vehicle car, const Condition& want, const Condition& seen, const Condi
     health(want.engine, seen.engine, arrived.engine, damage[0], [&](float v) { VEHICLE::SET_VEHICLE_ENGINE_HEALTH(car, v); });
     health(want.body, seen.body, arrived.body, damage[1], [&](float v) { VEHICLE::SET_VEHICLE_BODY_HEALTH(car, v); });
     health(want.tank, seen.tank, arrived.tank, damage[2], [&](float v) { VEHICLE::SET_VEHICLE_PETROL_TANK_HEALTH(car, v); });
-    if (std::fabs(want.fuel - seen.fuel) > 0.2f) vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, want.fuel / capacity);
+    if (std::fabs(want.fuel - seen.fuel) > 0.2f) vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, std::max(want.fuel / capacity, kLeastTank));
     // The hood is left to the game: it lifts it a little by itself when the engine is badly hurt.
     for (int i = 0; i < 8; ++i) {
         const unsigned bit = 1u << i;
@@ -268,7 +268,7 @@ void remove_car(Vehicle car) {
 void script() {
     g_keep = {setting("keep_damage", 1) != 0, setting("keep_fuel", 1) != 0};
     g_refuel_price = setting("refuel_price", 20);
-    g_record = setting("record", 0) != 0 && getGameVersion() == kBuild;
+    apphook::refuel_price = g_refuel_price;
     load();
     load_dents();
     say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, refuel price %d",
@@ -277,13 +277,13 @@ void script() {
     // Only with the damage kept: otherwise the app's "Repair" is the way to have a car repaired.
     if (g_keep.damage) {
         apphook::note = [](const char* line) { say("%s", line); };
-        say("app: %d of %d damage readings watched for wrecks",
-            apphook::install(static_cast<const uint8_t*>(getGameBase())), apphook::kChecks);
+        say("app: %d of %d hooks placed (the damage readings for wrecks, and the driveable check for an empty tank)",
+            apphook::install(static_cast<const uint8_t*>(getGameBase())), apphook::kChecks + 3);
+        price::refuel_ready = apphook::submit_original && apphook::text_original;
     }
 
-    // Off until the car being made can be told apart: the number matched is not the car's own, and another car asked
-    // for was answered with the old one.
-    hold::enabled = setting("hold_old_car", 0) != 0;
+    // The game hands back the player's own car in place of the one it makes (hold.h).
+    hold::enabled = setting("hold_old_car", 1) != 0;
     // A car the game made anew gets its engine, tyres, windows, doors and fuel back. Its dents only with
     // restore_dents: written into a new car they do not come out reliably.
     const bool restore_damage = setting("restore_damage", 1) != 0;
@@ -303,7 +303,7 @@ void script() {
     price::note = [](int turned, unsigned long took) {
         // Later searches find nothing new, as they should: said once when there is nothing from the start.
         static bool told = false;
-        if (turned || !told) say("price: card script changed in %d copies, only wrecks pay repairs (searched %lu ms)", turned, took);
+        if (turned || !told) say("price: card script changed in %d copies (%d with the Refuel card), only wrecks pay repairs (searched %lu ms)", turned, price::fueled.load(), took);
         told = true;
     };
 
@@ -318,31 +318,18 @@ void script() {
     Vector3 last_at{};
     Condition held{}, arrived{}, wanted{}, looked{};  // looked: the car as it was a look ago
     Trial damage[3];
+    std::map<std::pair<uint64_t, uint64_t>, float> fuel_kept;  // each car's tank as last seen, for a hand-back from storage
     ULONGLONG holding_until = 0, try_at = 0, save_at = 0;
+    Vehicle engine_held{};  // the car whose engine is kept off on its sliver of fuel
     bool dirty = false;
-    // Test keys: the tank of the car in play set to 0, 2, 50 or 100 percent (keyboard codes in hexadecimal, 0: off).
-    constexpr float kFuelSet[4] = {0.0f, 0.02f, 0.5f, 1.0f};
-    const int fuel_key[4] = {setting("fuel_key_0", 0x75, 16), setting("fuel_key_2", 0x76, 16), setting("fuel_key_50", 0x77, 16),
-                             setting("fuel_key_100", 0x78, 16)};
-    bool fuel_down[4] = {};
-    int fuel_ask = -1;
     // The dent: what the car shows now (for the history), what is to be given back, and the pace of looking.
     shape::ShapePtr dent_seen, dent_to_give;
     ULONGLONG dent_until = 0, dent_at = 0, dent_read_at = 0, dent_early_at = 0;
     const bool dents_on = getGameVersion() == kBuild && g_keep.damage;
 
-    ULONGLONG phone_at = 0;
-    std::map<uint64_t, Vector3> left;  // where each car was last seen close by, since the load
+    ULONGLONG phone_at = 0, phone_since = 0;
     std::set<std::pair<uint64_t, uint64_t>> noticed;  // the cars taken up since the load
 
-    const std::vector<probe::Pattern> patterns = probe::read_patterns(g_dir + "vehicle-care-find.txt");
-    ULONGLONG search_at = 0, phone_since = 0;
-    bool searched = false;
-    int phone_searches = 0;
-    probe::Shot shot, crash_from;
-    float body_before = 0, crash_body = 0;
-    ULONGLONG report_at = 0;
-    int reports = 0, ticks = 0;
     Vehicle doomed{};  // the new car that is to go; asked again until it is gone
     ULONGLONG doomed_until = 0;
     std::set<std::pair<uint64_t, uint64_t>> hidden;  // stored cars (hold.h) put out of sight
@@ -393,6 +380,13 @@ void script() {
         say("hold: the stored car brought back, ground %s", ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(old) ? "there" : "not loaded yet");
     };
     std::map<uint64_t, float> height_of;  // and its height
+    // Where each followed car last stood still on loaded ground. When the player is moved far off, the ground under a car can
+    // go before the car is put away, and the car falls through the world; it is put back here before it is frozen, or its
+    // place would be under the map and the game would push it up through the ground when it comes back (a crash, a wheel off).
+    struct Spot {
+        Vector3 at, turned;
+    };
+    std::map<uint64_t, Spot> good_spot;
     std::map<uint64_t, std::pair<float, float>> health_of;  // each followed car's engine and body, to say when one is hurt
     // A car handed to a script is hurt a second time by the game: its saved damage is put on it again (the engine's damage
     // exactly doubled, 18 of 18 times), and an engine taken to nothing leaves the car dead for good. So a stored car is
@@ -476,11 +470,9 @@ void script() {
             ++run.id;
             run.from = clock;
             settling_until = now + 30000;
-            if (!searched) search_at = now + 30000;
             last = {};
             holding_until = 0;
             phone_at = 0;
-            left.clear();
             noticed.clear();
             say("play starts at game time %lld", clock);
         } else if (now < settling_until) {
@@ -556,6 +548,13 @@ void script() {
                     // Made the mod's own: left to the script that made it, the game takes it away when that script ends.
                     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(car.ref, TRUE, TRUE);
                     ENTITY::FREEZE_ENTITY_POSITION(car.ref, TRUE);
+                    const Vector3 now_at = ENTITY::GET_ENTITY_COORDS(car.ref, TRUE);
+                    if (const auto spot = good_spot.find(car.ref.b); spot != good_spot.end() && now_at.z < spot->second.at.z - 2.0f &&
+                                                       std::hypot(now_at.x - spot->second.at.x, now_at.y - spot->second.at.y) < 5.0f) {
+                        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(car.ref, spot->second.at, FALSE, FALSE, TRUE, 0.0f);
+                        ENTITY::SET_ENTITY_ROTATION(car.ref, spot->second.turned, 2, TRUE);
+                        say("hold: car %llx had fallen to height %.1f: put back where it stood (%.1f)", car.ref.b, now_at.z, spot->second.at.z);
+                    }
                     ENTITY::SET_ENTITY_VISIBLE(car.ref, FALSE);
                     ENTITY::SET_ENTITY_COLLISION(car.ref, FALSE, FALSE, FALSE);
                     say("hold: car of model %llx put away; %s", car.model, tyres_of(car.ref).c_str());
@@ -572,7 +571,7 @@ void script() {
             size_t n = 0;
             for (const hold::Car& car : followed) {
                 if (!ENTITY::DOES_ENTITY_EXIST(car.ref)) {
-                    health_of.erase(car.ref.b), height_of.erase(car.ref.b), prepped.erase(car.ref.b), undoing.erase(car.ref.b);
+                    health_of.erase(car.ref.b), height_of.erase(car.ref.b), good_spot.erase(car.ref.b), prepped.erase(car.ref.b), undoing.erase(car.ref.b);
                     continue;
                 }
                 if (n < std::size(hold::kept)) hold::kept[n++] = hold::struct_of(static_cast<uint8_t*>(getGameBase()), car.ref);
@@ -637,6 +636,10 @@ void script() {
                         VEHICLE::GET_VEHICLE_PETROL_TANK_HEALTH(car.ref), ENTITY::GET_ENTITY_HEALTH(car.ref));
                 }
                 was_z = there.z;
+                if (!hidden.count({car.ref.a, car.ref.b}) && ENTITY::GET_ENTITY_SPEED(car.ref) < 0.3f && !ENTITY::IS_ENTITY_IN_AIR(car.ref) &&
+                    ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(car.ref)) {
+                    good_spot[car.ref.b] = {there, ENTITY::GET_ENTITY_ROTATION(car.ref, 2)};
+                }
                 if (!prepped.count(car.ref.b)) was = {engine, body};
                 // The game's repair job knows a car by its skeleton. A wreck has none here: the app's repair of it is run.
                 const uint64_t cells[2] = {car.ref.a, car.ref.b};
@@ -804,36 +807,9 @@ void script() {
             const Entity in = inside ? PED::GET_VEHICLE_PED_IS_USING(ped, FALSE) : Entity{};
             std::lock_guard<std::mutex> guard(hold::lock);
             hold::sat = in;
+            apphook::seated[0] = in.a, apphook::seated[1] = in.b;
         }
 
-        // ---- Find where the game keeps the registered cars: once in play, and with the delivery app (any phone use) out.
-        const bool on_list = phone_since && now - phone_since >= 8000 && phone_searches < 2;
-        if (g_record && !patterns.empty() && ((search_at && now >= search_at) || on_list)) {
-            if (on_list) {
-                ++phone_searches;
-                phone_since = now;
-            } else {
-                search_at = 0;
-                searched = true;
-            }
-            say("searching memory for %zu patterns (%s)", patterns.size(), on_list ? "phone out" : "in play");
-            probe::search(g_dir + "vehicle-care-probe.txt", patterns);
-        }
-
-        // The test keys are looked at before anything can skip the pass: a key goes down once, and the tank is set
-        // when there is a car to set it on (the car in play, else the last one).
-        for (int k = 0; k < 4; ++k) {
-            const bool down = fuel_key[k] && (GetAsyncKeyState(fuel_key[k]) & 0x8000) != 0;
-            if (down && !fuel_down[k]) {
-                DWORD in_front = 0;
-                GetWindowThreadProcessId(GetForegroundWindow(), &in_front);
-                if (in_front == GetCurrentProcessId()) {
-                    fuel_ask = k;
-                    say("test key %d (code %x) pressed", k, fuel_key[k]);
-                }
-            }
-            fuel_down[k] = down;
-        }
         Vehicle car = inside ? PED::GET_VEHICLE_PED_IS_USING(ped, FALSE) : PLAYER::GET_PLAYERS_LAST_VEHICLE();
         // A car the app brought, or one standing there after a load, is not the last vehicle until it is entered: look
         // through the cars the game has tagged as the player's for one of a remembered model not yet noticed.
@@ -862,8 +838,6 @@ void script() {
             }
         }
         if (!car.valid() || !ENTITY::DOES_ENTITY_EXIST(car)) {
-            if (fuel_ask >= 0) say("test key: no car to set the tank of");
-            fuel_ask = -1;
             last = {};
             continue;
         }
@@ -872,10 +846,23 @@ void script() {
         vh::invoke<void>(GET_PETROL_CAPACITY_AND_LEVEL, car, &capacity, &level);
         // Nothing read: a car still loading. Bikes and boats without a tank report no capacity.
         if (capacity <= 0 || !std::isfinite(level)) continue;
-        if (fuel_ask >= 0) {
-            vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, kFuelSet[fuel_ask]);
-            say("test key: the tank set to %.0f%% (%.1f of %.0f)", kFuelSet[fuel_ask] * 100, kFuelSet[fuel_ask] * capacity, capacity);
-            fuel_ask = -1;
+        apphook::know(car.a, car.b, level <= capacity * 0.01f);
+        // The game flags a car as a wreck the first time its tank reads exactly nothing, and only a repair takes the flag off.
+        // So the tank never reaches nothing: a sliver stays, and the engine is kept off while only the sliver is left.
+        if (level < capacity * kLeastTank * 0.99f) {
+            vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, kLeastTank);
+            level = capacity * kLeastTank;
+        }
+        if (level <= capacity * kLeastTank * 1.5f && inside) {
+            const Entity in = PED::GET_VEHICLE_PED_IS_USING(ped, FALSE);
+            if (in.a == car.a && in.b == car.b) {
+                VEHICLE::SET_VEHICLE_ENGINE_ON(car, FALSE, TRUE, TRUE);
+                engine_held = car;
+            }
+        } else if (engine_held == car) {
+            // Fuel again: the engine may be started as usual (the hold above also kept it from starting by itself).
+            VEHICLE::SET_VEHICLE_ENGINE_ON(car, FALSE, TRUE, FALSE);
+            engine_held = {};
         }
         // Its health is being put right (hold.h made it whole as it was handed over): that is no repair, and not its condition.
         if (prepped.count(car.b) || undoing.count(car.b)) continue;
@@ -893,25 +880,9 @@ void script() {
         const float moved = std::hypot(at.x - last_at.x, at.y - last_at.y);
         const bool same = car == last;
 
-        // ---- What a crash changes in the game's records of this car.
-        if (g_record && reports < 12) {
-            if (!same) {
-                shot.clear();
-                report_at = 0;
-            } else if (!report_at && !shot.empty() && seen.body < body_before - 0.01f) {
-                crash_from = shot;
-                crash_body = body_before;
-                report_at = now + 2000;
-            }
-            if (report_at && now >= report_at) {
-                probe::report(g_dir + "vehicle-care-probe.txt", crash_from, probe::take_shot(car), crash_body, seen.body);
-                say("crash recorded (body %.2f -> %.2f)", crash_body, seen.body);
-                report_at = 0;
-                ++reports;
-            }
-            if (!report_at && (!same || ++ticks % 4 == 0)) shot = probe::take_shot(car);
-            body_before = seen.body;
-        }
+        // A stored car handed over stays where it was and is the same car, but the game sets its tank again: as good as come back.
+        const bool handed = apphook::handed_at && now - apphook::handed_at < 20000 && car.a == apphook::handed[0] && car.b == apphook::handed[1];
+        if (handed) apphook::handed_at = 0;  // the 5 s hold below keeps the tank as it was against the game's later setting
         const bool back = came_back(same, moved);
         const bool mended = !back && now >= holding_until && repaired(looked, seen);
         const bool hood_was_off = (looked.doors & 16) != 0;
@@ -923,6 +894,12 @@ void script() {
         last_at = at;
         if (hold::enabled && inside && hold::has(car.a, car.b)) hold::follow(car);
 
+        if (back && apphook::fuel_due) {
+            const uint64_t paid[2] = {apphook::refuel_ref[0], apphook::refuel_ref[1]};
+            if (!(paid[0] == car.a && paid[1] == car.b) && !apphook::there(paid)) {
+                apphook::refuel_ref[0] = car.a, apphook::refuel_ref[1] = car.b;  // the car paid for was made anew: this is it
+            }
+        }
         if (back) {
             noticed.insert({car.a, car.b});
             say("car %llx ref %llx:%llx: engine %.2f body %.2f fuel %.1f of %.0f", key, car.a, car.b, seen.engine, seen.body,
@@ -969,6 +946,20 @@ void script() {
             }
         }
 
+        // Handed back from storage: only its tank is put back as it was when it was put away (the game sets it anew).
+        if (handed && !back && g_keep.fuel) {
+            const auto kept = fuel_kept.find({car.a, car.b});
+            if (kept != fuel_kept.end()) {
+                arrived = wanted = seen;
+                wanted.fuel = kept->second;
+                damage[0] = damage[1] = damage[2] = {};
+                try_at = 0;
+                holding_until = now + 5000;
+                say("handed back: fuel %.1f put back (the game gave %.1f)", kept->second, seen.fuel);
+            }
+        }
+        if (now >= holding_until && !handed) fuel_kept[{car.a, car.b}] = seen.fuel;
+
         if (now < holding_until) {
             // Half a second apart: a setter takes effect after the frame it is called in.
             if (now >= try_at && differs(wanted, seen)) {
@@ -981,28 +972,20 @@ void script() {
             seen = wanted;
         }
 
-        // ---- A car brought with an empty tank gets a tenth of it, for a fee.
-        const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
-        if (std::hypot(me.x - at.x, me.y - at.y) < 50.0f) {
-            const auto was = left.find(key);
-            const bool known = was != left.end();
-            const float away = known ? std::hypot(at.x - was->second.x, at.y - was->second.y) : 0;
-            const bool phone_lately = phone_at != 0 && now - phone_at < 5 * 60 * 1000;
-            if (empty_tank(seen.fuel, capacity) && brought(known, away, phone_lately)) {
-                seen.fuel = wanted.fuel = capacity * 0.1f;
-                vh::invoke<void>(SET_PETROL_LEVEL_FRACTION, car, 0.1f);
-                Purse cash = read_purse(ped);
-                const bool paid = g_refuel_price > 0 && cash.ok;
-                if (paid) {
-                    take(cash, g_refuel_price, nullptr);
-                }
-                say("refuel: brought empty, a tenth put in, %d taken", paid ? g_refuel_price : 0);
-                char note[64];
-                std::snprintf(note, sizeof note, "Refuel: 10%% for $%d", paid ? g_refuel_price : 0);
-                showNotification(note);
-            }
-            left[key] = at;
+        // ---- A paid request for fuel: the car it was for gets its tenth as soon as the mod sees it (near, or when it arrives).
+        if (apphook::fuel_due && now >= apphook::fuel_due) apphook::fuel_due = 0;
+        if (apphook::fuel_due && car.a == apphook::refuel_ref[0] && car.b == apphook::refuel_ref[1]) {
+            // Exactly a tenth, held for a while: the game's delivery adds fuel of its own a moment after the press.
+            apphook::fuel_due = 0;
+            if (now >= holding_until) arrived = wanted = seen, damage[0] = damage[1] = damage[2] = {};
+            wanted.fuel = capacity * 0.1f;
+            try_at = 0;
+            holding_until = std::max<ULONGLONG>(holding_until, now + 10000);
+            apphook::know(car.a, car.b, false);
+            fuel_kept[{car.a, car.b}] = wanted.fuel;  // a hand-back now puts back the tenth, not the empty tank
+            say("refuel: paid for, a tenth put in (it read %.1f)", seen.fuel);
         }
+
 
         // ---- The dent: given back to a car that came back, and kept from the car as it is.
         if (dent_to_give && now >= dent_until) dent_to_give = nullptr;
@@ -1050,6 +1033,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         scriptRegister(module, script);
     } else if (reason == DLL_PROCESS_DETACH) {
         scriptUnregister(module);
+        price::unlay();  // before the hook it asks goes
         apphook::remove();
     }
     return TRUE;

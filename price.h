@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "refuel_code.h"
+
 namespace price {
 
 // The script's instructions as the game keeps them: what is replaced, and at kRefreshAt from it the refresh, which is
@@ -35,19 +37,91 @@ constexpr uint8_t kRefresh[] = {
     0xC1, 0xE4, 0x37, 0xFD, 0xF1};
 constexpr size_t kRefreshAt = 0x1151, kStep = 15;
 
-// Changes every copy of the script in [at, at + size) and says how many. Both places or neither.
+inline std::atomic<int> fueled{0};  // copies given the card's Refuel as well
+// The copies given the Refuel card (the start of each copy's code), to take it off when the plugin is unloaded: the card
+// asks the plugin's hook for its button and charge, and without the hook it would get the game's own answer to a call it
+// never makes. Taken off, a copy is as an earlier version left it (repairs only for wrecks), and is given the card again
+// when the plugin is loaded again.
+inline uint8_t* laid[8] = {};
+inline std::atomic<bool> refuel_ready{false};  // the hooks the card asks are in place: without them no Refuel card is laid
+
+inline bool still_laid(uint8_t* code) {
+    __try {
+        for (const auto& r : refuel_code::patches) {
+            if (std::memcmp(code + r.at, r.new_bytes, r.size) != 0) return false;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The card's Refuel (refuel_code.h) laid over the copy whose flags step is at `p`, when every place it changes is as
+// expected (`was` is what the flags step reads there now); otherwise nothing.
+inline bool lay_refuel(uint8_t* at, size_t size, uint8_t* p, const uint8_t* was) {
+    if (!refuel_ready) return false;
+    uint8_t* const code = p - refuel_code::kFlagsAt;
+    for (const auto& r : refuel_code::patches) {
+        const uint8_t* const expected = r.at == refuel_code::kFlagsAt ? was : r.old_bytes;
+        if (code + r.at < at || code + r.at + r.size > at + size || std::memcmp(code + r.at, expected, r.size) != 0) return false;
+    }
+    for (const auto& r : refuel_code::patches) std::memcpy(code + r.at, r.new_bytes, r.size);
+    // A slot of its own, or one whose copy the game has let go of (or a copy loaded anew over it).
+    for (auto& slot : laid) {
+        if (slot == code || !slot || !still_laid(slot)) {
+            slot = code;
+            break;
+        }
+    }
+    ++fueled;
+    return true;
+}
+
+// The Refuel card off every copy it was laid on (see `laid`). A copy the game has let go of is passed over.
+inline void unlay() {
+    for (auto& code : laid) {
+        if (!code) continue;
+        if (still_laid(code)) {
+            __try {
+                // The flags step first: the card stops asking before the rest goes.
+                std::memcpy(code + refuel_code::kFlagsAt, kFlagsNew, sizeof kFlagsNew);
+                for (const auto& r : refuel_code::patches) {
+                    if (r.at != refuel_code::kFlagsAt) std::memcpy(code + r.at, r.old_bytes, r.size);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        code = nullptr;
+    }
+}
+
+// Changes every copy of the script in [at, at + size) and says how many. Both places or neither. A copy changed by an
+// earlier version of this plugin (the flags step new, the refresh turned) is given the Refuel card as it is.
 inline int patch(uint8_t* at, size_t size) {
     int turned = 0;
     if (size < kRefreshAt + sizeof kRefresh) return 0;
     uint8_t* const last = at + size - kRefreshAt - sizeof kRefresh;
-    for (uint8_t* p = at; p <= last; ++p) {
-        p = static_cast<uint8_t*>(std::memchr(p, kFlags[0], last - p + 1));
-        if (!p) break;
-        uint8_t* const refresh = p + kRefreshAt;
-        if (std::memcmp(p, kFlags, sizeof kFlags) != 0 || std::memcmp(refresh, kRefresh, sizeof kRefresh) != 0) continue;
-        std::memcpy(p, kFlagsNew, sizeof kFlagsNew);
-        std::rotate(refresh, refresh + kStep, refresh + sizeof kRefresh);
-        ++turned;
+    uint8_t turned_refresh[sizeof kRefresh];
+    std::memcpy(turned_refresh, kRefresh, sizeof kRefresh);
+    std::rotate(turned_refresh, turned_refresh + kStep, turned_refresh + sizeof kRefresh);
+    for (const bool before : {true, false}) {
+        const uint8_t* const flags = before ? kFlags : kFlagsNew;
+        for (uint8_t* p = at; p <= last; ++p) {
+            p = static_cast<uint8_t*>(std::memchr(p, flags[0], last - p + 1));
+            if (!p) break;
+            uint8_t* const refresh = p + kRefreshAt;
+            if (std::memcmp(p, flags, sizeof kFlags) != 0 ||
+                std::memcmp(refresh, before ? kRefresh : turned_refresh, sizeof kRefresh) != 0) {
+                continue;
+            }
+            if (before) {
+                if (!lay_refuel(at, size, p, kFlags)) std::memcpy(p, kFlagsNew, sizeof kFlagsNew);
+                std::rotate(refresh, refresh + kStep, refresh + sizeof kRefresh);
+            } else if (!lay_refuel(at, size, p, kFlagsNew)) {
+                continue;
+            }
+            ++turned;
+        }
     }
     return turned;
 }

@@ -79,6 +79,13 @@ inline bool guarded(const Entity& ref, ULONGLONG now) {
     }
     return false;
 }
+// Handed back a moment ago (the scripts' set-up of it follows).
+inline bool just_handed(const Entity& ref, ULONGLONG now) {
+    for (const Car& car : cars) {
+        if (car.ref == ref && now < car.kept_until) return true;
+    }
+    return false;
+}
 inline bool guarded_skeleton(uint64_t skeleton, ULONGLONG now) {
     for (const Car& car : cars) {
         if (skeleton && car.skeleton == skeleton && guards(car, now)) return true;
@@ -114,15 +121,19 @@ struct Mend {
     uint64_t id;
     const char* name;
     apphook::Handler original;
-    uint64_t told;  // the car whose skip was last logged
+    uint64_t told;        // the car whose skip was last logged
+    uint64_t answer = 0;  // what a skipped call answers (0: nothing)
 };
 inline Mend mends[] = {{0x74B9AB107423A466ull, "engine health", nullptr, 0},
                        {0x0D73985FAA33551Bull, "body health", nullptr, 0},
                        {0x1C4136B3954D6E71ull, "petrol tank health", nullptr, 0},
                        {0xE96DF8FD94B93678ull, "tyre", nullptr, 0},
                        {0x562E51A9867EED7Dull, "full repair", nullptr, 0},
-                       {0xE645C63385285F13ull, "repair request", nullptr, 0}};
-constexpr int kMends = 6;
+                       {0xE645C63385285F13ull, "repair request", nullptr, 0},
+                       // Fits the car's setup (its parts, its wheels) anew. A car handed back already wears them; fitted again
+                       // into a front that is pushed in, a wheel strikes the body (the crash sound) and comes off. Answers "done".
+                       {0x0BD67FB8D7739376ull, "setup refit", nullptr, 0, 1}};
+constexpr int kMends = 7;
 
 template <int I>
 void on_mend(apphook::Call* call) {
@@ -132,7 +143,8 @@ void on_mend(apphook::Call* call) {
         bool skip;
         {
             std::lock_guard<std::mutex> guard(lock);
-            skip = guarded(Entity{car[0], car[1]}, GetTickCount64());
+            // The refit only while a car is being handed back: a mechanic's or a shop's fitting is let through.
+            skip = m.answer ? just_handed(Entity{car[0], car[1]}, GetTickCount64()) : guarded(Entity{car[0], car[1]}, GetTickCount64());
         }
         // Outside the lock: it calls natives.
         const bool refused = skip && !apphook::wrecked(car);
@@ -144,6 +156,7 @@ void on_mend(apphook::Call* call) {
                 note(line);
             }
             m.told = car[1];
+            if (m.answer && call->ret) *call->ret = m.answer;
             return;
         }
     }
@@ -152,7 +165,7 @@ void on_mend(apphook::Call* call) {
 
 // How many of them are hooked.
 inline int install_mends(const uint8_t* base) {
-    void (*const hooks[])(apphook::Call*) = {&on_mend<0>, &on_mend<1>, &on_mend<2>, &on_mend<3>, &on_mend<4>, &on_mend<5>};
+    void (*const hooks[])(apphook::Call*) = {&on_mend<0>, &on_mend<1>, &on_mend<2>, &on_mend<3>, &on_mend<4>, &on_mend<5>, &on_mend<6>};
     int hooked = 0;
     for (int i = 0; i < kMends; ++i) {
         void* at = apphook::find(base, mends[i].id);
@@ -395,6 +408,7 @@ inline bool swap_for(const void* from, Entity* old) {
     }
     for (auto& m : mends) m.told = 0;
     arrivals.push_back({made, *old});
+    apphook::handed[0] = old->a, apphook::handed[1] = old->b, apphook::handed_at = GetTickCount64();
     say("a car of model %llx is asked for: the stored one handed over", model, 0);
     guard.unlock();
     make_whole(*old);

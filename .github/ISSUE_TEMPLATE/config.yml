@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: ViceHook problems
+    url: https://github.com/0x000NULL/vicehook/issues
+    about: The game does not load plugins at all, or ViceHook itself crashes. Report those to ViceHook.

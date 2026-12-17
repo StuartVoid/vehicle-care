@@ -83,12 +83,6 @@ inline float next_damage(Trial& t, float want, float seen) {
 // drive between two looks (a quarter of a second), which is a delivery moving it.
 inline bool came_back(bool same_car, float moved_metres) { return !same_car || moved_metres > 50.0f; }
 
-// Whether a car was brought to the player: found far from where it was left. With no such place (not seen since
-// the load), a recent use of the phone counts.
-inline bool brought(bool left_known, float moved_metres, bool phone_lately) {
-    return left_known ? moved_metres > 50.0f : phone_lately;
-}
-
 // Under this a tank counts as empty.
 inline bool empty_tank(float fuel, float capacity) { return fuel <= capacity * 0.01f; }
 

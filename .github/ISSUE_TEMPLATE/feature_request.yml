@@ -1,0 +1,27 @@
+name: Feature request
+description: An idea for something Vehicle Care could do.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the situation in the game you have in mind. A clear "when I do X, I would like Y" helps most.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing or annoying
+      description: What happens in the game today, and why it bothers you.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like instead
+      description: How it should work, from the player's side. Include prices, settings or app text if they matter.
+    validations:
+      required: true
+  - type: textarea
+    id: other
+    attributes:
+      label: Anything else
+      description: Other mods that do something similar, screenshots, or ideas for a setting to switch it on or off.

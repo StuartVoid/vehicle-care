@@ -1,0 +1,63 @@
+name: Bug report
+description: Something in Vehicle Care does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please fill in every field: a bug that can be reproduced gets fixed much sooner.
+        Before you start, check that you have the latest release and that the bug is not already reported.
+  - type: input
+    id: version
+    attributes:
+      label: Vehicle Care version
+      description: The release you installed, for example 1.0.0.
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game build and ViceHook version
+      description: Vehicle Care is made for Xbox Series build 1.0.2.1. The ViceHook version is at the top of `mods\ViceHook.log`.
+      placeholder: "1.0.2.1, ViceHook x.y.z"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you see? What did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exactly what you did, step by step. Mention teleports, the delivery app, garages, saves and missions.
+      placeholder: |
+        1. Parked the car with an empty tank
+        2. Went about 1 km away
+        3. Opened the delivery app and pressed Refuel
+        4. ...
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Your vehicle-care.ini
+      description: Paste the content of `mods\vehicle-care.ini`.
+      render: ini
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Attach `mods\vehicle-care.log` (drag the file here), or paste the lines from the minutes around the problem.
+        Tell us the time it happened, so we can find it in the log.
+    validations:
+      required: true
+  - type: textarea
+    id: other
+    attributes:
+      label: Other mods and screenshots
+      description: Other plugins you use (trainers, teleport mods), and screenshots or a short video if they help.

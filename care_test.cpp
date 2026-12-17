@@ -161,8 +161,6 @@ int main() {
     assert(next_damage(whole, 1.0f, 0.75f) == 0.0f);  // wanted whole again
 
     // Brought: far from where it was left, or unseen since the load and the phone just used.
-    assert(brought(true, 120.0f, false) && !brought(true, 3.0f, true));
-    assert(brought(false, 0.0f, true) && !brought(false, 0.0f, false));
     assert(empty_tank(0.0f, 50) && !empty_tank(5.0f, 50));
 
     // Repaired: whole where it was not a look ago, or broken doors the game has cleared.
