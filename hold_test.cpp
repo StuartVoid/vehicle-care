@@ -92,16 +92,27 @@ int main() {
     assert(reads() == 7);
     apphook::ours = false, apphook::phone = false;
     assert(reads() == 7);
-    // A followed car is not repaired by the scripts however long it stands, unless the player sits in it; one just
-    // handed back not even then.
+    // Two cars handed back one after the other are both guarded, each for its own time.
     const Entity first{1, 2}, second{3, 4};
     hold::cars = {{first, 0, false, 100, 7}, {second, 0, false, 200, 8}};
-    hold::sat = {};
-    assert(hold::guarded(first, 150) && hold::guarded_skeleton(7, 150));
-    hold::sat = first;
-    assert(hold::guarded(first, 50) && hold::guarded_skeleton(7, 50));
-    assert(!hold::guarded(first, 150) && !hold::guarded_skeleton(7, 150) && hold::guarded(second, 150));
-    assert(!hold::guarded(Entity{5, 6}, 50) && !hold::guarded_skeleton(0, 50));
+    assert(hold::guarded(first, 50) && hold::guarded(second, 50));
+    assert(!hold::guarded(first, 150) && hold::guarded(second, 150));
+    assert(hold::guarded_skeleton(7, 50) && hold::guarded_skeleton(8, 50) && !hold::guarded_skeleton(0, 50));
+    // The game's removal of a followed car is not run; another's is, and the mod's own, and any while loading.
+    static int removals = 0;
+    hold::original_remove = [](uintptr_t, uint64_t, uint64_t, uint64_t) -> uint64_t { return ++removals, 1; };
+    hold::kept[0] = 0x5000;
+    hold::on_remove(0x5000, 0, 0, 0);
+    assert(removals == 0);
+    hold::on_remove(0x6000, 0, 0, 0);
+    hold::on_remove(0, 0, 0, 0);
+    assert(removals == 2);
+    hold::bypass = true;
+    hold::on_remove(0x5000, 0, 0, 0);
+    hold::bypass = false, hold::loading = true;
+    hold::on_remove(0x5000, 0, 0, 0);
+    hold::loading = false;
+    assert(removals == 4);
     // A stored car of the model is picked before a parked one, a parked one before none.
     const Entity parked{5, 6}, stored{7, 8};
     const std::vector<hold::Car> known = {{stored, 9, true}, {parked, 9, false}};

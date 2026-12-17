@@ -8,7 +8,8 @@ sit in a car nothing is held: gas stations and body shops work as usual.
 
 - **The same car back** (`hold_old_car=1`, Xbox Series build 1.0.2.1): a car asked for in the delivery app or taken
   from a garage is the one you left, dents and parts included. The game's own delete of it is not run, and the car is
-  handed back in place of the new one. While you are not sitting in it, scripts cannot repair it.
+  handed back in place of the new one. The game's own removal of it (when you leave a garage, or a mission starts)
+  is refused too.
 - **Damage:** engine, body and fuel tank health, broken glass, burst tyres and missing doors are given back to a car
   the game made anew (`restore_damage`).
 - **The delivery app's price:** no repair charge, only the base rate and delivery. A damaged car next to you is
@@ -24,6 +25,7 @@ sit in a car nothing is held: gas stations and body shops work as usual.
 - The same car back is for one game session. After a load or a restart of the game the car is a new one, and gets its
   condition back but not its dents (`restore_dents=1` writes them back, not reliably) or bent parts.
 - Two cars of one model cannot be told apart: the held one answers for both.
+- Every car held this way stays in the world until a load or a restart; the game's own limit bounds how many.
 - A burst tyre given back to a new car looks and drives whole: only the game's record of it says burst.
 - The app does not say "Refuel" for an empty car; it says "Request".
 - A delivered or loaded car gets its condition back as you walk up (within 200 m), once the game has tagged it as

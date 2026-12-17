@@ -41,7 +41,7 @@ struct Car {
     Entity ref;
     uint64_t model = 0;   // 0 until the mod has read it
     bool stored = false;  // the scripts think it deleted
-    ULONGLONG kept_until = 0;  // handed back: not repaired until then, sat in or not
+    ULONGLONG kept_until = 0;  // handed back: not repaired until then
     uint64_t skeleton = 0;     // and its skeleton, for the game's repair
 };
 inline std::vector<Car> cars;
@@ -59,26 +59,24 @@ inline std::atomic<unsigned> asks{0};
 inline std::atomic<ULONGLONG> asked_at{0};
 
 // The app has the game repair the car it is handed: dents, parts and lights. That repair (0x5DB04C0, build 1.0.2.1; a
-// job runs it for each car queued to be fixed) is not run for a followed car. It is told by its skeleton, found as the
+// job runs it for each car queued to be fixed) is not run for the held car. It is told by its skeleton, found as the
 // repair itself finds it.
 using Fix = void (*)(void*);
 using Drawable = uint64_t (*)(uint64_t);
 inline Fix original_fix;
 inline Drawable drawable_of;
+inline std::atomic<ULONGLONG> kept_until{0};  // some car is guarded until then; 0 ends all guarding
 
-// Under `lock`. A followed car is not repaired by the scripts: a garage repairs the one it shows, after a mission. The
-// one the player sits in may be (a gas station, a mod shop), unless it was handed back just now: each car has its own
-// time, as a second one is handed back under a second after the first.
-inline bool guards(const Car& car, ULONGLONG now) { return car.ref != sat || now < car.kept_until; }
+// Under `lock`. Each car has its own time: a second one is handed back under a second after the first.
 inline bool guarded(const Entity& ref, ULONGLONG now) {
     for (const Car& car : cars) {
-        if (car.ref == ref && guards(car, now)) return true;
+        if (car.ref == ref && now < car.kept_until) return true;
     }
     return false;
 }
 inline bool guarded_skeleton(uint64_t skeleton, ULONGLONG now) {
     for (const Car& car : cars) {
-        if (skeleton && car.skeleton == skeleton && guards(car, now)) return true;
+        if (skeleton && car.skeleton == skeleton && now < car.kept_until) return true;
     }
     return false;
 }
@@ -93,11 +91,11 @@ inline uint64_t skeleton_of_fixed(void* self) {
 }
 
 inline void on_fix(void* self) {
-    {
+    if (GetTickCount64() < kept_until) {
         const uint64_t skeleton = skeleton_of_fixed(self);
         std::lock_guard<std::mutex> guard(lock);
         if (guarded_skeleton(skeleton, GetTickCount64())) {
-            if (note) note("hold: the game's repair of a followed car skipped");
+            if (note) note("hold: the game's repair of the held car skipped");
             return;
         }
     }
@@ -105,8 +103,7 @@ inline void on_fix(void* self) {
 }
 
 // The app also sets the car it is handed to full health, mends its tyres and asks the game to repair it (engine,
-// tyres, lights), by script natives, and so does a garage. Those calls are not made for a followed car (guards). The
-// mod's own are. A reference is the first two cells of each.
+// tyres, lights), by script natives. Those calls are not made for the held car. A reference is the first two cells of each.
 struct Mend {
     uint64_t id;
     const char* name;
@@ -123,12 +120,12 @@ inline Mend mends[] = {{0x74B9AB107423A466ull, "engine health", nullptr, false},
 template <int I>
 void on_mend(apphook::Call* call) {
     Mend& m = mends[I];
-    if (call->argc >= 2 && !bypass && !apphook::ours) {
+    if (call->argc >= 2 && GetTickCount64() < kept_until) {
         std::lock_guard<std::mutex> guard(lock);
         if (guarded(Entity{call->args[0], call->args[1]}, GetTickCount64())) {
             if (note && !m.told) {
                 char line[120];
-                std::snprintf(line, sizeof line, "hold: a script's %s of a followed car skipped", m.name);
+                std::snprintf(line, sizeof line, "hold: a script's %s of the held car skipped", m.name);
                 note(line);
             }
             m.told = true;
@@ -159,6 +156,50 @@ inline bool install_fix(uint8_t* base) {
     drawable_of = reinterpret_cast<Drawable>(base + 0x4E98AF0);
     void* at = base + 0x5DB04C0;
     return MH_CreateHook(at, reinterpret_cast<void*>(&on_fix), reinterpret_cast<void**>(&original_fix)) == MH_OK &&
+           MH_EnableHook(at) == MH_OK;
+}
+
+// The game itself removes a car a garage shows, with no script call: when the player leaves, or a mission starts. Its
+// removals are queued by one function (0x9EA7E0, build 1.0.2.1; DELETE_VEHICLE ends there too), which takes the car's
+// struct. Not run for a followed car, but for the mod's own deletes and while the game is loading.
+inline std::atomic<uintptr_t> kept[64];  // the structs of the followed cars, filled by the mod's pass
+inline std::atomic<bool> loading{false};
+using Remove = uint64_t (*)(uintptr_t, uint64_t, uint64_t, uint64_t);
+inline Remove original_remove;
+inline std::atomic<uintptr_t> told_of{0};  // the last car whose removal was logged
+
+inline uint64_t on_remove(uintptr_t car, uint64_t b, uint64_t c, uint64_t d) {
+    for (auto& slot : kept) {
+        if (!car || bypass || slot.load() != car) continue;
+        if (loading) break;
+        if (note && told_of.exchange(car) != car) note("hold: the game's removal of a followed car not run");
+        return 1;  // as if queued
+    }
+    return original_remove(car, b, c, d);
+}
+
+// A car's struct, found as a native finds it, under the natives' lock; 0 when gone. SEH, so no objects with destructors.
+inline uintptr_t struct_of(uint8_t* base, Entity ref) {
+    void* natives_lock = base + 0xAAD44E0;
+    uintptr_t found = 0;
+    reinterpret_cast<void (*)(void*)>(base + 0x4B40)(natives_lock);
+    __try {
+        __try {
+            found = reinterpret_cast<uintptr_t (*)(Entity*)>(base + 0xD35050)(&ref);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    } __finally {
+        reinterpret_cast<void (*)(void*)>(base + 0x4D9DAB0)(natives_lock);
+    }
+    return found;
+}
+
+// Only on the build the address is of.
+inline bool install_remove(uint8_t* base) {
+    const MH_STATUS started = MH_Initialize();
+    if (started != MH_OK && started != MH_ERROR_ALREADY_INITIALIZED) return false;
+    void* at = base + 0x9EA7E0;
+    return MH_CreateHook(at, reinterpret_cast<void*>(&on_remove), reinterpret_cast<void**>(&original_remove)) == MH_OK &&
            MH_EnableHook(at) == MH_OK;
 }
 
@@ -322,6 +363,7 @@ inline bool swap_for(const void* from, Entity* old) {
         car.kept_until = until;
     }
     for (auto& m : mends) m.told = false;
+    kept_until = until;
     arrivals.push_back({made, *old});
     say("a car of model %llx is asked for: the stored one handed over", model, 0);
     return true;

@@ -50,3 +50,10 @@ natives for deformation, so everything below was read from game memory and code.
 - Hardware write breakpoints (debug registers on every thread plus a vectored exception handler, which must be removed
   when the plugin unloads) to find who writes a field; the call chain is mapped to functions by the exe's unwind table.
 - The game's script watchdog kills a long synchronous scan (about 30 s): do long work in slices.
+
+## How the game removes a car
+
+Removals are queued by the function at `0x9EA7E0` (build 1.0.2.1; `DELETE_VEHICLE` reaches it through `0x1D291E0`)
+and carried out later (`0xC89C20` empties a list), so a breakpoint on the car only shows the late step. Refusing the
+first for the cars followed keeps the ones a garage shows. Seen asking: engine cleanup jobs and the script native
+`0x696CF6284BD35199`.

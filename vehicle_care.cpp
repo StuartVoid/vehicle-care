@@ -286,6 +286,7 @@ void script() {
         say("hold: repair hook %s", hold::install_fix(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
         say("hold: %d of 6 mending calls watched", hold::install_mends(static_cast<const uint8_t*>(getGameBase())));
         say("hold: result hook %s", hold::install_write(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
+        say("hold: removal hook %s", hold::install_remove(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
     }
 
     // The app repairs only wrecks here, so its card is made to ask nothing for repairs but theirs.
@@ -328,7 +329,6 @@ void script() {
     Vehicle doomed{};  // the new car that is to go; asked again until it is gone
     ULONGLONG doomed_until = 0;
     std::set<std::pair<uint64_t, uint64_t>> hidden;  // stored cars (hold.h) put out of sight
-    std::map<std::pair<uint64_t, uint64_t>, Hash> owners;  // the script each followed car was last seen to belong to
 
     for (;;) {
         bool swapping;
@@ -359,7 +359,8 @@ void script() {
         }
 
         // A loading screen can leave the same reference on a car made anew.
-        if (DLC::GET_IS_LOADING_SCREEN_ACTIVE()) {
+        hold::loading = DLC::GET_IS_LOADING_SCREEN_ACTIVE() != 0;
+        if (hold::loading) {
             loading = true;
             continue;
         }
@@ -414,29 +415,8 @@ void script() {
             }
             for (const hold::Car& car : known) {
                 const bool there = ENTITY::DOES_ENTITY_EXIST(car.ref) != 0;
-                if (there) {
-                    // Logged when it changes, to tell whose a car was if it vanishes.
-                    const Hash owner = ENTITY::GET_ENTITY_SCRIPT(car.ref);
-                    Hash& was = owners[{car.ref.a, car.ref.b}];
-                    if (owner != was) say("hold: car %llx is the script %x's", car.ref.b, static_cast<unsigned>(owner));
-                    was = owner;
-                    // The game's repair job knows a car by its skeleton.
-                    if (dents_on) {
-                        const uint64_t skeleton = dents::skeleton_of(car.ref);
-                        std::lock_guard<std::mutex> guard(hold::lock);
-                        for (hold::Car& kept : hold::cars) {
-                            if (kept.ref == car.ref) kept.skeleton = skeleton;
-                        }
-                    }
-                    // A car a garage only shows is never put away, and left to the garage's script it goes with it when a
-                    // mission starts. Not the one sat in: that one the game looks after.
-                    if (!car.stored && car.ref != hold::sat && !ENTITY::DOES_ENTITY_BELONG_TO_THIS_SCRIPT(car.ref)) {
-                        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(car.ref, TRUE, TRUE);
-                    }
-                }
-                const bool wreck = there && car.ref != hold::sat && look_at(car.ref, 0).destroyed;
-                if (!car.stored && there && !wreck) continue;
-                if (!there || wreck) {
+                if (!car.stored && there) continue;
+                if (!there || look_at(car.ref, 0).destroyed) {
                     // A wreck is not handed back: the game's new, repaired car is what comes then.
                     say("hold: %s car of model %llx, %llx, is %s", car.stored ? "stored" : "followed", car.model, car.ref.b,
                         there ? "a wreck: let go" : "gone");
@@ -449,15 +429,7 @@ void script() {
                             }
                         }
                     }
-                    // A stored one is out of sight and goes; one left standing stays, the game's to clear away.
-                    if (there && car.stored) {
-                        remove_car(car.ref);
-                    } else if (there) {
-                        Vehicle left_behind = car.ref;
-                        hold::bypass = true;
-                        vh::invoke<void>(0xE9D4698BB68E2D07ull, &left_behind);  // SET_ENTITY_AS_NO_LONGER_NEEDED
-                        hold::bypass = false;
-                    }
+                    if (there) remove_car(car.ref);
                 } else if (hidden.insert({car.ref.a, car.ref.b}).second) {
                     // Made the mod's own: left to the script that made it, the game takes it away when that script ends.
                     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(car.ref, TRUE, TRUE);
@@ -465,9 +437,30 @@ void script() {
                     ENTITY::SET_ENTITY_VISIBLE(car.ref, FALSE);
                     ENTITY::SET_ENTITY_COLLISION(car.ref, FALSE, FALSE, FALSE);
                     say("hold: car of model %llx put away", car.model);
+                    // Told now: the game's repair of a car handed back may be run before the next pass.
+                    const uint64_t skeleton = dents_on ? dents::skeleton_of(car.ref) : 0;
+                    std::lock_guard<std::mutex> guard(hold::lock);
+                    for (hold::Car& kept : hold::cars) {
+                        if (kept.ref == car.ref) kept.skeleton = skeleton;
+                    }
                 }
             }
         }
+        // The game's own removal of the followed cars is not run (hold.h).
+        if (getGameVersion() == kBuild && hold::enabled) {
+            std::vector<hold::Car> followed;
+            {
+                std::lock_guard<std::mutex> guard(hold::lock);
+                followed = hold::cars;
+            }
+            size_t n = 0;
+            for (const hold::Car& car : followed) {
+                if (n == std::size(hold::kept) || !ENTITY::DOES_ENTITY_EXIST(car.ref)) continue;
+                hold::kept[n++] = hold::struct_of(static_cast<uint8_t*>(getGameBase()), car.ref);
+            }
+            while (n < std::size(hold::kept)) hold::kept[n++] = 0;
+        }
+
         // A script was handed a stored car in place of a new one (hold.h): it is moved there, and the new one goes.
         {
             std::vector<hold::Arrival> swaps;
