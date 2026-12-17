@@ -1,8 +1,8 @@
 # Vehicle Care
 
 A ViceHook plugin for GTA VI: your cars keep their damage and fuel. A car you park, store, call with the delivery
-app or load from a save comes back the way you left it, with the same dents, parts, wheels, engine and tank. The
-delivery app gets a real **Refuel** option for a car with an empty tank.
+app or load from a save comes back the way you left it, with the same engine, body damage and tank. Dents are kept
+within a game session, but not between saves. The delivery app gets a real **Refuel** option for a car with an empty tank.
 
 Made for the Xbox Series build **1.0.2.1** of the game.
 
@@ -11,7 +11,8 @@ Made for the Xbox Series build **1.0.2.1** of the game.
 - **Same car back.** When you call a car with the delivery app or take it out of a garage, the game normally builds a
   fresh copy. Vehicle Care hands back your own car instead, with its dents, missing parts, wheels and damage.
 - **Damage and fuel are remembered.** Engine, body, fuel tank, broken glass and missing doors are kept between
-  deliveries, garages and saves. A car never comes back with more fuel than it had.
+  deliveries, garages and saves. A car never comes back with more fuel than it had. Dents are not restored after
+  loading a save (see Known limits).
 - **No free repairs.** The delivery app no longer repairs a car for free on the way. Only a wreck is repaired, and it
   pays the game's full repair fee.
 - **Refuel in the delivery app.** A car with an empty tank shows a **Refuel** button instead of Request:
@@ -53,6 +54,8 @@ To uninstall, delete `vehicle-care.asi`. To make the plugin forget every car, de
 
 ## Known limits
 
+- **Dents are not restored between saves.** After you load a save or restart the game, a car comes back with its
+  engine, body damage and fuel, but without its dents and bent parts.
 - **One game session.** The same car is handed back only until you load a save or restart the game. After that the
   car is a new one: it gets its damage and fuel back, but not its dents (unless `restore_dents=1`) or bent parts.
 - **Two cars of the same model** cannot be told apart, so one stored car answers for both.
