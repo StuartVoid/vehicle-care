@@ -171,7 +171,7 @@ int hook_checks(const uint8_t* base, std::integer_sequence<int, I...>) {
 // of a native the script never uses that way (_SUBMIT_SCRIPT_EVENT), with a fourth argument that marks it. The answers are
 // the game's own: a label hash its text table holds ("Refuel"), and a charge the card adds to the price as it does a repair.
 inline Handler submit_original;
-inline int refuel_price = 20;  // what the card charges to fill an empty tank; 0: nothing
+inline int refuel_price = 10;  // what the card charges for a tenth of a tank (an empty one, or a wreck's); 0: nothing
 constexpr uint32_t kMagicLabel = 0x56434C42, kMagicPrice = 0x56435052;
 constexpr uint32_t kRepair = 0xFD836D68, kRequest = 0x1A1A818D, kRetrieve = 0x71B37D8B, kRefuel = 0xE809FC38;
 
@@ -305,6 +305,12 @@ inline void card_car(const uint64_t* given, const uint8_t* self, uint64_t* car) 
     }
 }
 
+// The card is a wreck's (its record's wreck flags), which the game repairs.
+inline bool card_broken(const uint8_t* self) {
+    uint8_t rec[0x10];
+    return copy_bytes(self + 0xD0, rec, sizeof rec) && (rec[0xB] || rec[0xC]);
+}
+
 // The card's label for the button (the card object `self`: its record at +0xD0, its cost at +0x120, its distance at +0x124).
 inline uint32_t label(const uint64_t* car, const uint8_t* self) {
     uint8_t rec[0x40];
@@ -326,15 +332,24 @@ inline uint32_t label(const uint64_t* car, const uint8_t* self) {
 struct Words {
     uint32_t label, record;  // the label's hash; its record's offset in the text table
     const char* was;         // how its text begins, to be sure it is the right entry
-    const char* now;
+    const char* now;         // the wording the entry holds: `fuel` or `wreck`
     uint64_t* pointer;       // where the entry holds its string's address, once found
     uint64_t kept;
+    const char* fuel;        // an empty tank's card
+    const char* wreck;       // a wreck's card: its repair brings a tenth of a tank too
 };
-inline Words words[2] = {{0xB116B71D, 0xE45A0, "Robbery Tip TBD", "~2$~ for 10% of fuel.", nullptr, 0},
-                         {0xE12FBBE2, 0x106F00, "AMERICA'S FITTEST", "~1$~ base rate, plus ~2$~ for 10% of fuel and delivery distance.", nullptr, 0}};
+// A wreck's near line: the game gives it the repairs only, so the base rate (read off the card) is written in when the card asks
+// for its label.
+inline char near_wreck[96] = "~2$~ for repairs, 10% of fuel included, plus the base rate.";
+inline Words words[2] = {{0xB116B71D, 0xE45A0, "Robbery Tip TBD", "~2$~ for 10% of fuel.", nullptr, 0, "~2$~ for 10% of fuel.",
+                          near_wreck},
+                         {0xE12FBBE2, 0x106F00, "AMERICA'S FITTEST", "~1$~ base rate, plus ~2$~ for 10% of fuel and delivery distance.",
+                          nullptr, 0, "~1$~ base rate, plus ~2$~ for 10% of fuel and delivery distance.",
+                          "~1$~ base rate, plus ~2$~ for repairs and delivery distance, 10% of fuel included."}};
 constexpr uintptr_t kTextTable = 0x1840400000;
 constexpr uint32_t kNearText = 0xB116B71D, kFarText = 0xE12FBBE2, kNearRepairs = 0xA0CD84EE, kFarRepairs = 0x4B9876E3;
 inline bool refuel_card = false;  // the card whose button was last asked for is a refuel one
+inline bool wreck_card = false;   // or a wreck's, whose repair brings a tenth of a tank
 inline Handler text_original;
 
 inline bool lay_words(Words& w) {
@@ -368,6 +383,18 @@ inline bool lay_all_words() {
     if (note) note(ok ? "app: the card's fuel wording is in the text table" : "app: the text table's entries were not found (the card keeps its own wording)");
     return ok;
 }
+// The wording the two entries hold: a wreck's card or an empty tank's.
+inline void use_words(bool wreck) {
+    for (Words& w : words) {
+        const char* want = wreck ? w.wreck : w.fuel;
+        DWORD old = 0;
+        if (!w.pointer || w.now == want || !VirtualProtect(w.pointer, 8, PAGE_READWRITE, &old)) continue;
+        *w.pointer = reinterpret_cast<uint64_t>(want);
+        VirtualProtect(w.pointer, 8, old, &old);
+        w.now = want;
+    }
+}
+
 inline void put_back_words() {
     for (Words& w : words) {
         if (!w.pointer) continue;
@@ -386,7 +413,7 @@ inline void put_back_words() {
 
 // _CREATE_LOCALIZED_TEXT (table, label, arguments): every text a script shows. The card's two lines for a repair become ours.
 inline void text(Call* call) {
-    if (refuel_card && words[0].pointer && words[1].pointer) {
+    if ((refuel_card || wreck_card) && words[0].pointer && words[1].pointer) {
         for (int i = 0; i < call->argc && i < 3; ++i) {
             const uint32_t label = static_cast<uint32_t>(call->args[i]);
             const uint32_t swap = label == kNearRepairs ? kNearText : label == kFarRepairs ? kFarText : 0;
@@ -414,14 +441,22 @@ inline void fuel_only(const uint64_t event) {
     int32_t charge = 0;
     std::memcpy(&charge, b + 0x18, 4);
     // The card's event only: no retrieve, no wreck, marked repair, a flag byte at +0x1C and a charge that is a price.
-    if (b[0x10] || b[0x11] || b[0x14] != 1 || b[0x1C] > 1 || charge <= 0 || charge > 100000) return;
-    // The pressed card: its entry is the event's first number. Only a car that wants fuel has its mark taken off.
     int32_t entry = 0;
     std::memcpy(&entry, b, 4);
     uint64_t car[2] = {};
     for (const Link& l : links) {
         if (l.entry == entry && l.a) car[0] = l.a, car[1] = l.b;
     }
+    // A wreck's repair: it keeps its mark (the game repairs it), and the car brings a tenth of a tank, paid for with it. The
+    // car the game makes anew is the one the mod's pass gives it to, when this one is gone.
+    if (!b[0x10] && b[0x11] && refuel_price > 0 && charge > 0 && charge <= 1000000) {
+        refuel_ref[0] = car[0], refuel_ref[1] = car[1];
+        fuel_due = GetTickCount64() + 180000;
+        if (note) note("app: a wreck's repair, with a tenth of a tank");
+        return;
+    }
+    if (b[0x10] || b[0x11] || b[0x14] != 1 || b[0x1C] > 1 || charge <= 0 || charge > 100000) return;
+    // The pressed card: its entry is the event's first number. Only a car that wants fuel has its mark taken off.
     if (!car[0] || !wants_fuel(car)) return;
     uint8_t* mark = reinterpret_cast<uint8_t*>(event) + 0x14;
     __try {
@@ -439,7 +474,19 @@ inline void submit(Call* call) {
         uint64_t car[2];
         card_car(call->args, reinterpret_cast<const uint8_t*>(call->args[2]), car);
         const uint32_t hash = label(car, reinterpret_cast<const uint8_t*>(call->args[2]));
+        const bool broken = card_broken(reinterpret_cast<const uint8_t*>(call->args[2]));
         refuel_card = hash == kRefuel && lay_all_words();
+        wreck_card = broken && refuel_price > 0 && lay_all_words();
+        int32_t rate = 0;
+        if (wreck_card && copy_bytes(reinterpret_cast<const uint8_t*>(call->args[2]) + 0x15C, reinterpret_cast<uint8_t*>(&rate), 4) &&
+            rate > 0 && rate < 1000000) {
+            // The card holds the plain rate ($100) and the game charges a wreck $125 for it, read as a quarter more;
+            // read the game's own sum if a car ever shows otherwise.
+            rate += rate / 4;
+            if (rate >= 1000) std::snprintf(near_wreck, sizeof near_wreck, "$%d,%03d base rate, plus ~2$~ for repairs, 10%% of fuel included.", rate / 1000, rate % 1000);
+            else std::snprintf(near_wreck, sizeof near_wreck, "$%d base rate, plus ~2$~ for repairs, 10%% of fuel included.", rate);
+        }
+        if (refuel_card || wreck_card) use_words(wreck_card);
         tune_rate(reinterpret_cast<uint8_t*>(call->args[2]), hash == kRefuel);
         static uint32_t last = 0;
         static int told = 0;
@@ -457,11 +504,19 @@ inline void submit(Call* call) {
         uint64_t car[2];
         card_car(call->args, reinterpret_cast<const uint8_t*>(call->args[2]), car);
         static int told = 0;
-        const bool fuel = refuel_price > 0 && wants_fuel(car);
-        tune_rate(reinterpret_cast<uint8_t*>(call->args[2]), fuel);
+        const bool empty = refuel_price > 0 && wants_fuel(car);
+        const bool wreck = refuel_price > 0 && card_broken(reinterpret_cast<const uint8_t*>(call->args[2]));
+        const bool fuel = empty || wreck;
+        tune_rate(reinterpret_cast<uint8_t*>(call->args[2]), empty);
         if (note && fuel && told < 20) {
             ++told;
-            note("app: the card charges for fuel");
+            int32_t rate = -1, fee = -1;
+            copy_bytes(reinterpret_cast<const uint8_t*>(call->args[2]) + 0x15C, reinterpret_cast<uint8_t*>(&rate), 4);
+            copy_bytes(reinterpret_cast<const uint8_t*>(call->args[2]) + 0x128, reinterpret_cast<uint8_t*>(&fee), 4);
+            char line[128];
+            std::snprintf(line, sizeof line, "app: the card charges %d for %s; base rate %d, delivery fee %d", refuel_price,
+                          wreck ? "a wreck's tenth of a tank" : "fuel", rate, fee);
+            note(line);
         }
         *call->ret = fuel ? static_cast<uint64_t>(refuel_price) : 0;
         return;

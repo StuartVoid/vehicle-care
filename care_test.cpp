@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "care.h"
+#include "items.h"
 
 int main() {
     const Condition saved{0.4f, 0.95f, 0.9f, 12.0f, false};
@@ -13,18 +14,21 @@ int main() {
     Condition c = restore(fresh, saved, both);
     assert(c.engine == 0.4f && c.body == 0.95f && c.tank == 0.9f && c.fuel == 12.0f);
 
-    // Never more than it has: a car that is worse now stays worse.
+    // Never healthier than it is: a car that is worse now stays worse. Its tank is the one remembered.
     const Condition worse{0.1f, 0.1f, 0.1f, 1.0f, false};
     c = restore(worse, saved, both);
-    assert(c.engine == 0.1f && c.fuel == 1.0f);
+    assert(c.engine == 0.1f && c.fuel == 12.0f);
+    // A full tank saved: the game's three quarters on a car made anew is filled back up (the game's log, 15:19:52).
+    c = restore({1, 1, 1, 37.5f, false}, {0.2f, 0.69f, 1, 49.95f, false}, both);
+    assert(c.fuel == 49.95f && c.engine == 0.2f);
 
     // An empty tank stays empty.
     c = restore(fresh, {0.4f, 0.5f, 0.9f, 0.0f, false}, both);
     assert(c.fuel == 0.0f);
 
-    // Destroyed: it comes back as the game gives it (Scooter Bros repaired it).
+    // Destroyed: it comes back as the game gives it, fuel included (its burnt tank is not given back).
     c = restore(fresh, {0, 0, 0, 5.0f, true}, both);
-    assert(c.engine == 1 && c.fuel == 5.0f);
+    assert(c.engine == 1 && c.fuel == fresh.fuel);
 
     // Each half can be switched off.
     c = restore(fresh, saved, {false, true});
@@ -227,6 +231,154 @@ int main() {
         o.push_back(Entry{100, Condition{}, 5, 5, r.id, shape(40.0f)});
         trim_dents(o, r.id);
         assert(o.back().dent);
+    }
+
+    // Two cars of one model, told apart by their items: each gets its own condition, never the other's.
+    {
+        const auto none = [](const Entry&) { return false; };
+        const Run now{5, 100};
+        std::vector<Entry> paragons;
+        Entry old_one{50, Condition{0.9f, 0.9f, 1, 30, false}, 1, 1};  // from before items were kept
+        Entry crashed{60, Condition{0.14f, 0.35f, 1, 36, false}, 2, 2};
+        crashed.item = 0xf4db;
+        paragons.push_back(old_one);
+        paragons.push_back(crashed);
+        // The crashed one, made anew with another reference, finds its own by its item.
+        assert(recall(paragons, now, 100, 7, 7, none, 0xf4db)->c.engine == 0.14f);
+        // The other gets nothing: not the crashed one's, and not the old entry, which may have been either car's.
+        assert(recall(paragons, now, 100, 8, 8, none, 0x6bbb) == nullptr);
+        // Once the other has one of its own, that is what it gets.
+        Entry other{70, Condition{1, 0.8f, 1, 20, false}, 3, 3};
+        other.item = 0x6bbb;
+        paragons.push_back(other);
+        assert(recall(paragons, now, 100, 8, 8, none, 0x6bbb)->c.body == 0.8f);
+        assert(recall(paragons, now, 100, 7, 7, none, 0xf4db)->c.engine == 0.14f);
+        // An entry without an item is not a car with one's: it may be a stranger's car of the model, taken for a drive.
+        std::vector<Entry> single{old_one};
+        assert(recall(single, now, 100, 9, 9, none, 0x1234) == nullptr);
+        assert(recall(single, now, 100, 9, 9, none, 0x1234, true) == nullptr);
+        // Its item not known yet: as before, by reference, else the model's newest.
+        assert(recall(paragons, now, 100, 2, 2, none)->c.engine == 0.14f);
+        // remember() gives an entry of this run its car's item once known.
+        std::vector<Entry> h;
+        remember(h, Entry{80, Condition{0.5f, 0.5f, 1, 10, false}, 4, 4}, now);
+        Entry named{81, Condition{0.5f, 0.5f, 1, 10, false}, 4, 4};
+        named.item = 0xabc;
+        assert(remember(h, named, now) && h.size() == 1 && h[0].item == 0xabc);
+    }
+
+    // Which of two Paragons a request is for: the newest lookup of a Paragon-kind item before it (from the game's log).
+    {
+        const uint64_t paragon = 0xd97cb42a0c5cc67dull, other = 0x10b562dec1e138aaull;
+        const uint64_t p1 = 0xf4db57d457aadc7full, p2 = 0x6bbb1a9104a14b72ull;
+        const std::map<uint32_t, uint64_t> kinds{{0xb96cacea, paragon}, {0x8c1c772f, other}};
+        // The app's list (both, the other last), the car pressed, then the parts and other cars.
+        const std::vector<items::Look> asked_p1{{1000, p2, 0xb96cacea}, {1900, p1, 0xb96cacea}, {1950, 0x90fb1d6557aadc7full, 0x01c675fb},
+                                                {2000, p1, 0xb96cacea}, {2010, 0xdaa51a0257aadc7full, 0x8c1c772f}};
+        assert(items::wanted(asked_p1, 2050, paragon, kinds) == p1);
+        const std::vector<items::Look> asked_p2{{1500, p1, 0xb96cacea}, {1990, p2, 0xb96cacea}, {2010, 0xdaa51a0257aadc7full, 0x8c1c772f}};
+        assert(items::wanted(asked_p2, 2050, paragon, kinds) == p2);
+        // Another model's request is not taken for a Paragon, nor a lookup too old, nor one after the request.
+        assert(items::wanted(asked_p2, 2050, other, kinds) == 0xdaa51a0257aadc7full);
+        assert(items::wanted(asked_p2, 5000, paragon, kinds) == 0);
+        assert(items::wanted(asked_p2, 1000, paragon, kinds) == 0);
+        // A delivery of p1, then the garage taking p2, the car the player had: p1 was looked up last, but it is the car
+        // just delivered, so the garage's request is for p2 (from the game's log, 13:01:43).
+        const std::vector<items::Look> garage{{1500, p2, 0xb96cacea}, {1900, p1, 0xb96cacea}, {1990, p1, 0xb96cacea}};
+        assert(items::wanted(garage, 2050, paragon, kinds) == p1);
+        assert(items::wanted(garage, 2050, paragon, kinds, {p1}) == p2);
+        // A model whose kind is not known yet: the request does not say.
+        assert(items::wanted(asked_p2, 2050, 0x1234, kinds) == 0);
+    }
+
+    // Saves: each loads with its own cars; one the mod never saw written loads with none.
+    {
+        const auto none = [](const Entry&) { return false; };
+        const uint64_t blue = 0x6bbb1a9104a14b72ull, brown = 0xf4db57d457aadc7full, paragon = 0xd97cb42a0c5cc67dull;
+        std::map<uint64_t, std::vector<Entry>> hist;
+        Run r{2, 1000};
+        Entry e{1000, fresh, 1, 1, 0, nullptr, blue};
+        remember(hist[paragon], e, r);
+        Entry b{1010, saved, 2, 2, 0, nullptr, brown};
+        remember(hist[paragon], b, r);
+        std::vector<Snap> snaps;
+        keep_snap(snaps, snapshot(hist, r, 1020, 100, 100, 10));  // "10 AM": blue whole, brown hurt
+        Entry crashed{4600, {0.1f, 0.3f, 0.9f, 20.0f, false}, 1, 1, 0, nullptr, blue};
+        remember(hist[paragon], crashed, r);
+        keep_snap(snaps, snapshot(hist, r, 4620, 100, 100, 10));  // "11 AM", same spot: blue crashed
+        assert(snaps.size() == 2 && snaps[1].cars[paragon].size() == 2);
+
+        // The 10 AM save: blue comes whole, brown hurt.
+        const int ten = match(snaps, 1020, 101, 100, 10);
+        assert(ten == 0);
+        auto base = base_of(snaps[ten], 1020);
+        Run loaded{3, 1020};
+        assert(recall(base[paragon], loaded, 1020, 7, 7, none, blue)->c.engine == 1);
+        assert(recall(base[paragon], loaded, 1020, 8, 8, none, brown)->c.engine == 0.4f);
+        // The 11 AM save: blue crashed. The clock may run on a little before the load is seen.
+        const int eleven = match(snaps, 4700, 100, 100, 10);
+        assert(eleven == 1);
+        base = base_of(snaps[eleven], 4700);
+        assert(recall(base[paragon], Run{4, 4700}, 4700, 7, 7, none, blue)->c.engine == 0.1f);
+        // A save made elsewhere, or at another time (made without the mod): nothing.
+        assert(match(snaps, 1020, 900, 100, 10) == -1);
+        assert(match(snaps, 9000, 100, 100, 10) == -1);
+        // The same save made again: one kept, the newer.
+        keep_snap(snaps, snapshot(hist, r, 4620, 102, 100, 10));
+        assert(snaps.size() == 2);
+        // A later stretch of play's entries are not in a save made before them.
+        Entry later{9000, worse, 1, 1, 9, nullptr, blue};
+        hist[paragon].push_back(later);
+        assert(snapshot(hist, Run{2, 1000}, 4620, 0, 0, 0).cars[paragon].size() == 2);
+        for (const Entry& x : snapshot(hist, Run{2, 1000}, 4620, 0, 0, 0).cars[paragon]) assert(x.when != 9000);
+    }
+
+    // Known by the save file the game read: that save's, even when the game puts the player elsewhere; a file the mod
+    // never saw written gets nothing, whatever the spot.
+    {
+        std::vector<Snap> snaps;
+        Snap a;
+        a.file = "SARC0000~f3\\v17", a.clock = 100, a.x = 0;
+        keep_snap(snaps, a);
+        Snap b = a;
+        b.file = "SARC0000~f3\\v18", b.x = 200;
+        keep_snap(snaps, b);
+        assert(match(snaps, 100, 90, 0, 0, "SARC0000~f3\\v18") == 1);
+        assert(match(snaps, 100, 0, 0, 0, "SARC0000~f3\\v19") == -1);
+        assert(match(snaps, 100, 0, 0, 0) == 0);
+        keep_snap(snaps, b);  // the same file again: one kept
+        assert(snaps.size() == 2);
+    }
+
+    // The app's request names its car by reading it twice at one moment (the game's log, 14:15:07: brown asked for, blue
+    // read last). R brown, B blue, o another model's car.
+    {
+        const uint64_t paragon = 0xd97cb42a0c5cc67dull, R = 0xf4db57d457aadc7full, B = 0x6bbb1a9104a14b72ull, o = 0x15d622ed57aadc7full;
+        const std::map<uint32_t, uint64_t> kinds{{0xb96cacea, paragon}, {0xeef17f72, 0xab50f48174204e80ull}};
+        std::vector<items::Look> l;
+        const auto at = [&](uint64_t t, std::initializer_list<uint64_t> ids) {
+            for (uint64_t id : ids) l.push_back({t, id, id == o ? 0xeef17f72u : 0xb96cacea});
+        };
+        at(937, {o, B, R, o, B, R, R});
+        at(969, {R, R});
+        at(1000, {R, o, B, R, R, R, o, B, B, B});
+        assert(items::wanted(l, 1000, paragon, kinds) == B);  // the newest: wrong
+        assert(items::paired(l, 1000, paragon, kinds) == R);
+        l.clear();
+        at(922, {R, B});
+        at(953, {B, B});
+        at(985, {B, R, B, B, B, R, R});
+        at(1000, {R});
+        assert(items::paired(l, 1000, paragon, kinds) == B);
+        assert(items::paired(l, 1000, paragon, kinds, {B}) == 0);
+        l.clear();
+        at(1000, {B, B, R, B});  // no pair: not told
+        assert(items::paired(l, 1000, paragon, kinds) == 0);
+        l.clear();  // 16:24:08: the asked-for car read twice with another model's item in the same moment
+        at(968, {R, R});
+        at(990, {R, o, B});
+        at(1000, {B, B, o});
+        assert(items::paired(l, 1000, paragon, kinds) == B);
     }
 
     std::puts("care_test: ok");

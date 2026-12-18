@@ -9,8 +9,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <excpt.h>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct Condition {
@@ -29,9 +32,11 @@ constexpr float kWorse = 0.003f;  // a difference in health that is more than no
 // What the car should have now, given what was remembered of it.
 inline Condition restore(const Condition& now, const Condition& saved, Keep keep) {
     Condition out = now;
-    // Fuel never comes back by itself, not even with a wreck's repair.
-    if (keep.fuel && saved.fuel < out.fuel - 0.05f) out.fuel = saved.fuel;
+    // A wreck comes back repaired, with the fuel its repair gave it: its burnt-out empty tank is not given back.
     if (saved.destroyed) return out;
+    // The tank as it was, more or less than the game gives (it makes a car anew with three quarters): a save loads
+    // with the fuel it was made with.
+    if (keep.fuel && std::fabs(saved.fuel - out.fuel) > 0.05f) out.fuel = saved.fuel;
     if (keep.damage) {
         if (saved.engine < out.engine - kWorse) out.engine = saved.engine;
         if (saved.body < out.body - kWorse) out.body = saved.body;
@@ -111,6 +116,7 @@ struct Entry {
     uint64_t ref_a = 0, ref_b = 0;  // the car's script reference
     int run = 0;                    // 0: read from the file
     std::shared_ptr<const std::vector<uint8_t>> dent;  // the car's dent (see dents.h); null: none
+    uint64_t item = 0;  // the car's inventory item (hold.h), which tells two cars of one model apart; 0: not known
 };
 
 // The same shape, give or take 2 cm: a standing car's points wander a little, and each wander must not count as a new shape.
@@ -128,7 +134,7 @@ inline bool same_dent(const std::shared_ptr<const std::vector<uint8_t>>& a, cons
 
 // A dent is 50 KB: only the newest few different ones of a model are kept (entries with the same one share it). The present
 // stretch of play comes first, whatever its game time: entries of another stretch lie later on the clock and must not push
-// the present crash out. ponytail: an older save gets the damage but no dent; a longer reach would need a bigger file.
+// the present crash out. Note: an older save gets the damage but no dent; a longer reach would need a bigger file.
 inline void trim_dents(std::vector<Entry>& all, int run, size_t keep = 6) {
     std::vector<const std::vector<uint8_t>*> kept;
     for (int pass = 0; pass < 2; ++pass) {
@@ -154,25 +160,37 @@ inline bool past(const Entry& e, Run run, long long now) {
     return e.run == run.id ? e.when <= now + kSlack : e.when <= run.from + kSlack;
 }
 
-// The condition to give back: the newest one of this very car, else the newest of its model, leaving
-// out those of a twin that is still out there. Entries are in the order of their time.
+// The condition to give back: the newest one of this very car (by its item, or its reference), else the newest of its
+// model, leaving out those of a twin that is still out there. Entries are in the order of their time.
+// `item`: the car's inventory item, 0 when not known. A car with an item never gets another item's condition, nor one
+// without an item once another car of the model has its own: whose that was can no longer be told.
+// `twins`: the player owns another car of the model, so an entry without an item may be that one's.
 template <class Twin>
-const Entry* recall(const std::vector<Entry>& all, Run run, long long now, uint64_t a, uint64_t b, Twin twin) {
+const Entry* recall(const std::vector<Entry>& all, Run run, long long now, uint64_t a, uint64_t b, Twin twin, uint64_t item = 0,
+                    bool twins = false) {
     // Of the model: what this start of the game saw (run != 0) before what the file holds, which may be another branch of play
     // that only looks newer by the game's clock.
     const Entry* seen = nullptr;
     const Entry* filed = nullptr;
+    bool others = false;  // another item of the model has entries
     for (auto e = all.rbegin(); e != all.rend(); ++e) {
         if (!past(*e, run, now)) continue;
-        if (e->ref_a == a && e->ref_b == b) return &*e;
+        if (item && e->item && e->item != item) {
+            others = true;
+            continue;
+        }
+        if ((item && e->item == item) || (e->ref_a == a && e->ref_b == b && (!item || !e->item))) return &*e;
         const Entry*& other = e->run ? seen : filed;
         if (!other && !twin(*e)) other = &*e;
     }
+    // A car with an item gets its own entries only: another car's of the model (a stranger's taken for a drive, or the
+    // player's other one) is not its past.
+    if (item) return nullptr;
     return seen ? seen : filed;
 }
 
 // Takes down a car's condition. True when the history changed.
-// ponytail: what another stretch of play wrote inside the time this one has covered is dropped, which is wrong if
+// Note: what another stretch of play wrote inside the time this one has covered is dropped, which is wrong if
 // that newer save is loaded again; keeping every branch apart would need the game to say which save this is.
 inline bool remember(std::vector<Entry>& all, Entry e, Run run, size_t cap = 200) {
     e.run = run.id;
@@ -192,7 +210,9 @@ inline bool remember(std::vector<Entry>& all, Entry e, Run run, size_t cap = 200
     const bool dropped = all.size() != before;
     for (auto o = all.rbegin(); o != all.rend(); ++o) {
         if (o->ref_a != e.ref_a || o->ref_b != e.ref_b || !past(*o, run, e.when)) continue;
-        if (!differs(o->c, e.c) && same_dent(o->dent, e.dent)) return dropped;
+        bool named = false;  // this car's, from before its item was known
+        if (o->run == run.id && !o->item && e.item) o->item = e.item, named = true;
+        if (!differs(o->c, e.c) && same_dent(o->dent, e.dent)) return dropped || named;
         if (o->run == run.id && e.when >= o->when && e.when - o->when < kSlack) {
             o->c = e.c;
             o->dent = e.dent;
@@ -210,6 +230,78 @@ inline bool remember(std::vector<Entry>& all, Entry e, Run run, size_t cap = 200
         all.erase(all.begin() + drop);
     }
     return true;
+}
+
+// ---- Saves ----------------------------------------------------------------
+// Each game save the mod sees written gets the cars as they were then, so a save loads with its own cars and a save the
+// mod never saw written (made without it) loads with none of the mod's. The game does not say which save it loads: a
+// save is known again by the game clock it carries back and the spot the player is put at.
+
+struct Snap {
+    std::string file;  // the game's save it went with: "SARC0000~<hash>\\v18"; empty: not known
+    long long clock = 0;
+    float x = 0, y = 0, z = 0;  // the player
+    std::map<uint64_t, std::vector<Entry>> cars;  // by model, one entry per car
+};
+
+constexpr float kSnapNear = 50.0f;      // metres: the player is put back where the save was made (a moving car's second)
+constexpr long long kSnapClock = 1800;  // game seconds: the clock the mod reads can stand still while the save's runs on
+
+// The save a load put the player back to: near its spot, its clock the closest (the newest of equals). -1: none.
+// `file`: the save the game read, when known: that save's cars, or none if the mod did not see it written.
+inline int match(const std::vector<Snap>& snaps, long long clock, float x, float y, float z, const std::string& file = {}) {
+    if (!file.empty()) {
+        for (int i = static_cast<int>(snaps.size()) - 1; i >= 0; --i) {
+            if (snaps[i].file == file) return i;
+        }
+        return -1;
+    }
+    int best = -1;
+    for (int i = 0; i < static_cast<int>(snaps.size()); ++i) {
+        const Snap& s = snaps[i];
+        const long long off = std::llabs(s.clock - clock);
+        if (off > kSnapClock || std::hypot(std::hypot(s.x - x, s.y - y), s.z - z) > kSnapNear) continue;
+        if (best < 0 || off <= std::llabs(snaps[best].clock - clock)) best = i;
+    }
+    return best;
+}
+
+// The cars as they are now: the newest entry of each car (by its item, or its reference without one).
+inline Snap snapshot(const std::map<uint64_t, std::vector<Entry>>& saved, Run run, long long clock, float x, float y, float z) {
+    Snap s{{}, clock, x, y, z, {}};
+    for (const auto& [model, history] : saved) {
+        std::vector<Entry>& out = s.cars[model];
+        for (auto e = history.rbegin(); e != history.rend(); ++e) {
+            if (!past(*e, run, clock)) continue;
+            const bool had = std::any_of(out.begin(), out.end(), [&](const Entry& o) {
+                return e->item ? o.item == e->item : !o.item && o.ref_a == e->ref_a && o.ref_b == e->ref_b;
+            });
+            if (!had) out.insert(out.begin(), *e);
+        }
+        if (out.empty()) s.cars.erase(model);
+    }
+    return s;
+}
+
+// Kept: a save made again at the same moment and spot takes the place of the old one; the oldest go past `cap`.
+inline void keep_snap(std::vector<Snap>& snaps, Snap s, size_t cap = 60) {
+    snaps.erase(std::remove_if(snaps.begin(), snaps.end(),
+                               [&](const Snap& o) {
+                                   return s.file.empty() ? o.file.empty() && o.clock == s.clock && std::hypot(o.x - s.x, o.y - s.y) < 5.0f
+                                                         : o.file == s.file;
+                               }),
+                snaps.end());
+    snaps.push_back(std::move(s));
+    if (snaps.size() > cap) snaps.erase(snaps.begin(), snaps.end() - cap);
+}
+
+// What a loaded save starts with: its cars, as of before this stretch of play.
+inline std::map<uint64_t, std::vector<Entry>> base_of(const Snap& s, long long from) {
+    auto out = s.cars;
+    for (auto& [model, history] : out) {
+        for (Entry& e : history) e.run = 0, e.when = std::min(e.when, from - kSlack);
+    }
+    return out;
 }
 
 // ---- Money ----------------------------------------------------------------

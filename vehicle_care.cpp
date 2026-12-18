@@ -6,10 +6,13 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cwchar>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
@@ -20,17 +23,38 @@
 #include "dents.h"
 #include "shape.h"
 #include "hold.h"
+#include "ids.h"
 #include "main.h"
 #include "natives.h"
 #include "price.h"
 
 namespace {
 
+// Past chapter 1 of the story? There the player has no garages and no delivery app (Joey brings and repairs the car), so the
+// mod stays off. Read from ViceHook's story flow (its console's `flow finished`): Discharge Time (553AED00, the last mission
+// of chapter 1) or What's in the Bag? (A03CE927, the first of chapter 2) done. -1: not known (no flowRun in this ViceHook, or
+// the flow not found), and the mod works as before. Script thread only.
+int past_chapter1() {
+    using FlowRun = int (*)(const char*, char*, int);
+    static const FlowRun run = [] {
+        const HMODULE vh = GetModuleHandleA("ViceHook.dll");
+        return vh ? reinterpret_cast<FlowRun>(GetProcAddress(vh, "flowRun")) : nullptr;
+    }();
+    if (!run) return -1;
+    static std::string out(1 << 18, '\0');
+    out[0] = 0;
+    run("finished 100000", out.data(), static_cast<int>(out.size()));
+    const char* text = out.c_str();
+    if (!std::strstr(text, "finished nodes")) return -1;
+    return std::strstr(text, "553AED00") || std::strstr(text, "A03CE927") ? 1 : 0;
+}
+
 // Not in the native list by these names; the ids called by worldsmith by worldsmithh (GPL-3.0-or-later).
 constexpr uint64_t GET_PETROL_CAPACITY_AND_LEVEL = 0x9D3825FF88C2ACF0ull;
 constexpr uint64_t SET_PETROL_LEVEL_FRACTION = 0x27AF2B2CB362AC7Bull;
 // Model keys are 64-bit in this game, and the SDK's GET_ENTITY_MODEL keeps only the lower half.
 constexpr uint64_t GET_ENTITY_MODEL_KEY = 0x6DEF2C9A2589560Cull;
+constexpr uint64_t GET_ITEM_OF_ENTITY = 0x55B7A478431ADA8Full;  // (entity, int* inventory, item ID*), as the scripts read it
 // The parts fitted to a car, as a mod shop handles them: what is in a slot, take it off, put one on.
 constexpr uint64_t GET_VEHICLE_PART_IN_SLOT = 0x5F92584040AFFA8Bull;
 constexpr uint64_t REMOVE_VEHICLE_PART = 0xBAF45734DD937C4Eull;
@@ -45,8 +69,20 @@ Keep g_keep;
 // Xbox Series build 1.0.2.1, the one every address and script byte here is of.
 constexpr uint32_t kBuild = 1794606036;
 constexpr float kLeastTank = 0.004f;  // of the tank: what is always left, so the game never sees an empty one
-int g_refuel_price = 20;  // what the app's Refuel card charges for a tenth of a tank; 0: no Refuel card
-std::map<uint64_t, std::vector<Entry>> g_saved;  // by model
+int g_refuel_price = 10;  // what the app's Refuel card charges for a tenth of a tank; 0: no Refuel card
+std::map<uint64_t, std::vector<Entry>> g_saved;  // by model: the present stretch of play, and what its save started it with
+std::vector<Snap> g_snaps;                       // the cars of each save the mod saw written (care.h); under g_snap_lock
+// The game writes a save from its pause menu, where the mod's script does not run: a wait of the system's keeps the cars
+// as the script last saw them (g_now) with each save written.
+std::mutex g_snap_lock;
+Snap g_now;
+bool g_now_ok = false;  // false while a load is under way: what the script saw is not the save's
+std::map<std::string, int> g_slots;
+HANDLE g_saves_changed = INVALID_HANDLE_VALUE, g_saves_wait = nullptr;
+// The save the game last read: "SARC0000~<hash>\\v18", and when (GetTickCount64). Under g_snap_lock.
+std::string g_read_save;
+ULONGLONG g_read_at = 0;
+std::vector<std::string> g_skipped;  // saves written while a load was being matched: given the cars once it is
 
 void say(const char* format, ...) {
     FILE* f = nullptr;
@@ -80,18 +116,39 @@ struct Slow {
     }
 };
 
+// A save: a line "save clock x y z", then a line per car of it.
 void load() {
     FILE* f = nullptr;
-    if (fopen_s(&f, (g_dir + "vehicle-care.txt").c_str(), "r") != 0 || !f) return;
+    if (fopen_s(&f, (g_dir + "vehicle-care-saves.txt").c_str(), "r") != 0 || !f) return;
     unsigned long long model;
     int destroyed;
-    Entry e;
-    while (fscanf_s(f, "%llu %lld %f %f %f %f %d %u %u %u %llu %llu", &model, &e.when, &e.c.engine, &e.c.body, &e.c.tank,
-                    &e.c.fuel, &destroyed, &e.c.windows, &e.c.tyres, &e.c.doors, &e.ref_a, &e.ref_b) == 12) {
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        Snap s;
+        char file[128] = {};
+        if (sscanf_s(line, "save %lld %f %f %f %127s", &s.clock, &s.x, &s.y, &s.z, file, static_cast<unsigned>(sizeof file)) >= 4) {
+            s.file = file;
+            g_snaps.push_back(std::move(s));
+            continue;
+        }
+        Entry e;
+        const int got = sscanf_s(line, "%llu %lld %f %f %f %f %d %u %u %u %llu %llu %llu", &model, &e.when, &e.c.engine, &e.c.body,
+                                 &e.c.tank, &e.c.fuel, &destroyed, &e.c.windows, &e.c.tyres, &e.c.doors, &e.ref_a, &e.ref_b, &e.item);
+        if (got < 13 || g_snaps.empty()) continue;
         e.c.destroyed = destroyed != 0;
-        g_saved[model].push_back(e);
+        g_snaps.back().cars[model].push_back(e);
     }
     std::fclose(f);
+}
+
+// Every entry of every save, with its model.
+template <class Each>
+void each_entry(Each each) {
+    for (Snap& s : g_snaps) {
+        for (auto& [model, cars] : s.cars) {
+            for (Entry& e : cars) each(model, e);
+        }
+    }
 }
 
 // The shapes, beside the conditions: each different shape once, then one record per entry that has one, found again by
@@ -116,11 +173,9 @@ void load_dents() {
         uint32_t id;
         while (shapes.size() == count && std::fread(&model, 8, 1, f) == 1 && std::fread(&when, 8, 1, f) == 1 &&
                std::fread(&a, 8, 1, f) == 1 && std::fread(&b, 8, 1, f) == 1 && std::fread(&id, 4, 1, f) == 1 && id < count) {
-            const auto found = g_saved.find(model);
-            if (found == g_saved.end()) continue;
-            for (Entry& e : found->second) {
-                if (e.when == when && e.ref_a == a && e.ref_b == b) e.dent = shapes[id];
-            }
+            each_entry([&](uint64_t m, Entry& e) {
+                if (m == model && e.when == when && e.ref_a == a && e.ref_b == b) e.dent = shapes[id];
+            });
         }
     }
     std::fclose(f);
@@ -129,21 +184,17 @@ void load_dents() {
 void save_dents() {
     const std::string path = g_dir + "vehicle-care-shape.bin", next = path + ".new";
     std::vector<const dents::Dent*> shapes;  // each different one, as the entries share them
-    for (const auto& [model, history] : g_saved) {
-        for (const Entry& e : history) {
-            if (e.dent && std::find(shapes.begin(), shapes.end(), e.dent.get()) == shapes.end()) shapes.push_back(e.dent.get());
-        }
-    }
+    each_entry([&](uint64_t, const Entry& e) {
+        if (e.dent && std::find(shapes.begin(), shapes.end(), e.dent.get()) == shapes.end()) shapes.push_back(e.dent.get());
+    });
     // Written only when what it holds changed: it is big, and the history is saved every few seconds.
     static std::string written;
     std::string now;
-    for (const auto& [model, history] : g_saved) {
-        for (const Entry& e : history) {
-            if (!e.dent) continue;
-            const uint64_t key[5] = {model, static_cast<uint64_t>(e.when), e.ref_a, e.ref_b, reinterpret_cast<uint64_t>(e.dent.get())};
-            now.append(reinterpret_cast<const char*>(key), sizeof key);
-        }
-    }
+    each_entry([&](uint64_t model, const Entry& e) {
+        if (!e.dent) return;
+        const uint64_t key[5] = {model, static_cast<uint64_t>(e.when), e.ref_a, e.ref_b, reinterpret_cast<uint64_t>(e.dent.get())};
+        now.append(reinterpret_cast<const char*>(key), sizeof key);
+    });
     if (now == written) return;
     FILE* f = nullptr;
     if (fopen_s(&f, next.c_str(), "wb") != 0 || !f) return;
@@ -156,17 +207,15 @@ void save_dents() {
         std::fwrite(&size, 4, 1, f);
         std::fwrite(shape->data(), 1, size, f);
     }
-    for (const auto& [model, history] : g_saved) {
-        for (const Entry& e : history) {
-            if (!e.dent) continue;
-            const uint32_t id = static_cast<uint32_t>(std::find(shapes.begin(), shapes.end(), e.dent.get()) - shapes.begin());
-            std::fwrite(&model, 8, 1, f);
-            std::fwrite(&e.when, 8, 1, f);
-            std::fwrite(&e.ref_a, 8, 1, f);
-            std::fwrite(&e.ref_b, 8, 1, f);
-            std::fwrite(&id, 4, 1, f);
-        }
-    }
+    each_entry([&](uint64_t model, const Entry& e) {
+        if (!e.dent) return;
+        const uint32_t id = static_cast<uint32_t>(std::find(shapes.begin(), shapes.end(), e.dent.get()) - shapes.begin());
+        std::fwrite(&model, 8, 1, f);
+        std::fwrite(&e.when, 8, 1, f);
+        std::fwrite(&e.ref_a, 8, 1, f);
+        std::fwrite(&e.ref_b, 8, 1, f);
+        std::fwrite(&id, 4, 1, f);
+    });
     std::fclose(f);
     MoveFileExA(next.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
@@ -175,23 +224,135 @@ void save() {
     Slow slow("save");
     save_dents();
     // Written beside and moved over, so a game closed meanwhile leaves the old file whole.
-    const std::string path = g_dir + "vehicle-care.txt", next = path + ".new";
+    const std::string path = g_dir + "vehicle-care-saves.txt", next = path + ".new";
     FILE* f = nullptr;
     if (fopen_s(&f, next.c_str(), "w") != 0 || !f) return;
-    for (const auto& [model, history] : g_saved) {
-        for (const Entry& e : history) {
-            std::fprintf(f, "%llu %lld %.4f %.4f %.4f %.3f %d %u %u %u %llu %llu\n", model, e.when, e.c.engine, e.c.body, e.c.tank, e.c.fuel, e.c.destroyed ? 1 : 0,
-                         e.c.windows, e.c.tyres, e.c.doors, e.ref_a, e.ref_b);
+    for (const Snap& s : g_snaps) {
+        std::fprintf(f, "save %lld %.2f %.2f %.2f %s\n", s.clock, s.x, s.y, s.z, s.file.c_str());
+        for (const auto& [model, cars] : s.cars) {
+            for (const Entry& e : cars) {
+                std::fprintf(f, "%llu %lld %.4f %.4f %.4f %.3f %d %u %u %u %llu %llu %llu\n", model, e.when, e.c.engine, e.c.body, e.c.tank, e.c.fuel, e.c.destroyed ? 1 : 0,
+                             e.c.windows, e.c.tyres, e.c.doors, e.ref_a, e.ref_b, e.item);
+            }
         }
     }
     std::fclose(f);
     MoveFileExA(next.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
+// The folders under a folder whose names fit `pattern`.
+std::vector<std::string> folders(const std::string& under, const char* pattern) {
+    std::vector<std::string> out;
+    WIN32_FIND_DATAA d;
+    const HANDLE h = FindFirstFileA((under + "\\" + pattern).c_str(), &d);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if ((d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && d.cFileName[0] != '.') out.push_back(under + "\\" + d.cFileName);
+    } while (FindNextFileA(h, &d));
+    FindClose(h);
+    return out;
+}
+
+// The newest version of each of the game's save slots (data\<title>\saves\<user>\<container>\SARC...\v<n>, beside the mods
+// folder): one more is a save written.
+std::map<std::string, int> save_slots() {
+    std::map<std::string, int> out;
+    for (const std::string& title : folders(g_dir + "..\\data", "*")) {
+        for (const std::string& user : folders(title + "\\saves", "*")) {
+            for (const std::string& box : folders(user, "*")) {
+                for (const std::string& slot : folders(box, "SARC*")) {
+                    int& newest = out[slot];
+                    for (const std::string& v : folders(slot, "v*")) newest = std::max(newest, std::atoi(v.c_str() + v.find_last_of('\\') + 2));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// A save written: the cars as the script last saw them go with it.
+void CALLBACK on_saves_changed(void*, BOOLEAN) {
+    FindNextChangeNotification(g_saves_changed);
+    std::map<std::string, int> now_slots = save_slots();
+    std::lock_guard<std::mutex> guard(g_snap_lock);
+    for (const auto& [slot, version] : now_slots) {
+        if (version <= g_slots[slot]) continue;
+        const char* name = slot.c_str() + slot.find_last_of('\\') + 1;
+        if (!g_now_ok) {
+            g_skipped.push_back(std::string(name) + "\\v" + std::to_string(version));
+            say("saves: %s v%d written while a save is being loaded: kept once the load is known", name, version);
+            continue;
+        }
+        Snap s = g_now;
+        s.file = std::string(name) + "\\v" + std::to_string(version);
+        keep_snap(g_snaps, std::move(s));
+        save();
+        say("saves: %s v%d written at game time %lld (%.0f,%.0f,%.0f): %zu models of cars kept with it", name, version, g_now.clock,
+            g_now.x, g_now.y, g_now.z, g_now.cars.size());
+    }
+    g_slots = std::move(now_slots);
+}
+
+// The game reading a file of a save slot (SARC...\\v<n>\\...): which save it loads. The game names no save it loads.
+using CreateFileW_t = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+CreateFileW_t g_create_file = nullptr;
+HANDLE WINAPI on_create_file(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security, DWORD how, DWORD flags,
+                             HANDLE like) {
+    const wchar_t* at = name && (access & GENERIC_READ) && !(access & GENERIC_WRITE) ? std::wcsstr(name, L"SARC") : nullptr;
+    if (at && at != name && (at[-1] == L'\\' || at[-1] == L'/')) {
+        std::string file;
+        int separators = 0;
+        for (const wchar_t* c = at; *c && separators < 2 && file.size() < 120; ++c) {
+            if (*c == L'\\' || *c == L'/') {
+                if (++separators == 2) break;
+                file += '\\';
+            } else {
+                file += static_cast<char>(*c);
+            }
+        }
+        const size_t v = file.find("\\v");
+        // The file within the save: the game reads every save's "manifest", "blobs" and "1" over and over, in menus and in
+        // play; only a load reads its data, "0".
+        std::string rest;
+        const wchar_t* tail = at + std::wcscspn(at, L"\\/");
+        if (*tail) tail += 1 + std::wcscspn(tail + 1, L"\\/");
+        if (*tail) ++tail;
+        for (int i = 0; tail[i] && i < 95; ++i) rest += static_cast<char>(tail[i]);
+        if (separators == 2 && v != std::string::npos && v + 2 < file.size() && std::isdigit(static_cast<unsigned char>(file[v + 2])) &&
+            rest == "0") {
+            {
+                std::lock_guard<std::mutex> guard(g_snap_lock);
+                g_read_save = file;
+                g_read_at = GetTickCount64();
+            }
+            say("saves: the game reads %s (%s)", file.c_str(), rest.c_str());
+        }
+    }
+    return g_create_file(name, access, share, security, how, flags, like);
+}
+
+bool watch_reads() {
+    const MH_STATUS started = MH_Initialize();
+    if (started != MH_OK && started != MH_ERROR_ALREADY_INITIALIZED) return false;
+    void* at = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CreateFileW"));
+    return at && MH_CreateHook(at, reinterpret_cast<void*>(&on_create_file), reinterpret_cast<void**>(&g_create_file)) == MH_OK &&
+           MH_EnableHook(at) == MH_OK;
+}
+
 int setting(const char* name, int otherwise, int base = 10) {
     char value[16] = {};
     GetPrivateProfileStringA("vehicle-care", name, "", value, sizeof value, (g_dir + "vehicle-care.ini").c_str());
     return value[0] ? static_cast<int>(std::strtol(value, nullptr, base)) : otherwise;
+}
+
+// The player's car's inventory item (its ID's second half), which tells it from another car of its model; 0: none.
+// Remembered by hold.h for the hand-overs.
+uint64_t item_read(Vehicle car, uint64_t model) {
+    uint64_t inventory = 0, id[2] = {};
+    vh::invoke<void>(GET_ITEM_OF_ENTITY, car, &inventory, id);
+    if (id[0] != 0x80000000 || !id[1]) return hold::item_of(car);
+    if (hold::item_of(car) != id[1]) hold::tag(car, id[1], model);
+    return id[1];
 }
 
 Condition look_at(Vehicle car, float level) {
@@ -267,12 +428,18 @@ void remove_car(Vehicle car) {
 
 void script() {
     g_keep = {setting("keep_damage", 1) != 0, setting("keep_fuel", 1) != 0};
-    g_refuel_price = setting("refuel_price", 20);
+    g_refuel_price = setting("refuel_price", 10);
     apphook::refuel_price = g_refuel_price;
     load();
     load_dents();
-    say("vehicle-care: %zu cars remembered; keep damage %d, keep fuel %d, refuel price %d",
-        g_saved.size(), g_keep.damage, g_keep.fuel, g_refuel_price);
+    hold::garages_file = g_dir + "vehicle-care-garages.txt";
+    hold::load_garages();
+    // The player's cars of each model, so two of one model are known for two before the game names them this session.
+    each_entry([](uint64_t model, const Entry& e) {
+        if (e.item) hold::learn(e.item, model);
+    });
+    say("vehicle-care: %zu saves remembered; keep damage %d, keep fuel %d, refuel price %d",
+        g_snaps.size(), g_keep.damage, g_keep.fuel, g_refuel_price);
     say("own cars: %d of 3 tag calls watched", apphook::watch_tags(static_cast<const uint8_t*>(getGameBase())));
     // Only with the damage kept: otherwise the app's "Repair" is the way to have a car repaired.
     if (g_keep.damage) {
@@ -284,6 +451,9 @@ void script() {
 
     // The game hands back the player's own car in place of the one it makes (hold.h).
     hold::enabled = setting("hold_old_car", 1) != 0;
+    const bool hold_wanted = hold::enabled;
+    int chapter = -1;            // past_chapter1()
+    ULONGLONG chapter_at = 0;    // when to read it again
     // A car the game made anew gets its engine, tyres, windows, doors and fuel back. Its dents only with
     // restore_dents: written into a new car they do not come out reliably.
     const bool restore_damage = setting("restore_damage", 1) != 0;
@@ -295,7 +465,15 @@ void script() {
         say("hold: repair hook %s", hold::install_fix(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
         say("hold: %d of %d mending calls watched", hold::install_mends(static_cast<const uint8_t*>(getGameBase())), hold::kMends);
         say("hold: result hook %s", hold::install_write(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
+        say("hold: item hooks %s (two cars of one model told apart)",
+            hold::install_items(static_cast<const uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
         say("hold: removal hook %s", hold::install_remove(static_cast<uint8_t*>(getGameBase())) ? "placed" : "NOT placed");
+    }
+    // log_ids=1: what the scripts say of each car they make and tag, to tell two cars of one model apart. Logs only.
+    if (setting("log_ids", 0)) {
+        ids::note = [](const char* line) { say("%s", line); };
+        ids::install();
+        say("ids: logging on");
     }
 
     // The app repairs only wrecks here, so its card is made to ask nothing for repairs but theirs.
@@ -309,6 +487,16 @@ void script() {
 
     Run run;
     long long clock_before = 0;
+    // The game's saves: a save written gets the cars as they are; a save loaded gets the cars of its own (care.h).
+    g_slots = save_slots();
+    g_saves_changed = FindFirstChangeNotificationA((g_dir + "..\\data").c_str(), TRUE, FILE_NOTIFY_CHANGE_DIR_NAME);
+    const bool watched = g_saves_changed != INVALID_HANDLE_VALUE &&
+                         RegisterWaitForSingleObject(&g_saves_wait, g_saves_changed, on_saves_changed, nullptr, INFINITE, WT_EXECUTEDEFAULT);
+    say("saves: %zu game save slots seen, %s; reads %s", g_slots.size(), watched ? "watched" : "NOT watched",
+        watch_reads() ? "watched" : "NOT watched (a save is known by its spot only)");
+    Entity ped_was{};
+    std::string load_file;  // the save file the game read for the load being matched
+    ULONGLONG match_until = 0;  // a save was loaded: which one is looked for until then
     ULONGLONG settling_until = 0;  // the clock may be restored a moment after the loading screen
     bool loading = true;
 
@@ -319,9 +507,8 @@ void script() {
     Condition held{}, arrived{}, wanted{}, looked{};  // looked: the car as it was a look ago
     Trial damage[3];
     std::map<std::pair<uint64_t, uint64_t>, float> fuel_kept;  // each car's tank as last seen, for a hand-back from storage
-    ULONGLONG holding_until = 0, try_at = 0, save_at = 0;
+    ULONGLONG holding_until = 0, try_at = 0;
     Vehicle engine_held{};  // the car whose engine is kept off on its sliver of fuel
-    bool dirty = false;
     // The dent: what the car shows now (for the history), what is to be given back, and the pace of looking.
     shape::ShapePtr dent_seen, dent_to_give;
     ULONGLONG dent_until = 0, dent_at = 0, dent_read_at = 0, dent_early_at = 0;
@@ -434,15 +621,14 @@ void script() {
                 doomed = {};
             }
         }
-        if (dirty && now >= save_at) {
-            save();
-            dirty = false;
-            save_at = now + 2000;
-        }
 
         // A loading screen can leave the same reference on a car made anew.
         hold::loading = DLC::GET_IS_LOADING_SCREEN_ACTIVE() != 0;
         if (hold::loading) {
+            {
+                std::lock_guard<std::mutex> guard(g_snap_lock);
+                g_now_ok = false;
+            }
             loading = true;
             continue;
         }
@@ -464,6 +650,30 @@ void script() {
                 // A loading screen: the cars of before are gone. (A clock that jumps back, a mission quit, keeps the cars that wait.)
                 waiting.clear(), pending.clear(), settling.clear(), undoing.clear(), prepped.clear();
                 health_of.clear(), height_of.clear();
+                // The player made anew, or the clock gone back: a save loaded (a loading screen within play keeps both). It
+                // starts with the cars of its own save, once that is known, or with none.
+                // A save loaded: the game read a save's data ("0"), the mod has just started, or the clock went back. Another
+                // loading screen (a mission, a character switch, a death) keeps the cars. Without the game's saves found, the
+                // cars are kept as well: no save would ever be known again.
+                bool read_save, saves_known;
+                {
+                    std::lock_guard<std::mutex> guard(g_snap_lock);
+                    read_save = g_read_at && now - g_read_at < 300000;
+                    load_file = read_save ? g_read_save : std::string();
+                    g_read_at = 0;
+                    saves_known = !g_slots.empty();
+                }
+                const bool started = !ped_was.a && !ped_was.b;
+                if (saves_known && (read_save || started || clock < clock_before - kSlack)) {
+                    g_saved.clear();
+                    fuel_kept.clear();
+                    hold::forget_tags();
+                    match_until = now + 8000;
+                    chapter_at = 0;  // a save of another chapter
+                    say("saves: a save is loaded (%s)", read_save ? load_file.c_str() : started ? "the mod just started" : "the clock gone back");
+                } else {
+                    say("saves: a loading screen within play: the cars go on as they were");
+                }
             }
             loading = false;
             if (free_repairs) price::search();
@@ -479,6 +689,48 @@ void script() {
             run.from = clock;
         }
         clock_before = clock;
+        ped_was = ped;
+
+        // Which save was loaded: known by its clock and the player's spot, which may both be set a moment after the loading.
+        if (match_until) {
+            const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+            std::lock_guard<std::mutex> guard(g_snap_lock);
+            // The save file the game read for this load, else its spot.
+            const std::string& file = load_file;
+            const int found = match(g_snaps, clock, me.x, me.y, me.z, file);
+            if (found >= 0) {
+                const Snap& s = g_snaps[found];
+                g_saved = base_of(s, clock);
+                run.from = clock;
+                last = {};  // the car the player is in comes back again, with its own
+                noticed.clear();
+                match_until = 0;
+                say("saves: the save %s of game time %lld (%zu models) is loaded; game time %lld, %.0f m off", s.file.c_str(), s.clock,
+                    s.cars.size(), clock, std::hypot(std::hypot(s.x - me.x, s.y - me.y), s.z - me.z));
+            } else if (now >= match_until) {
+                match_until = 0;
+                say("saves: the save loaded (%s) at game time %lld (%.0f,%.0f,%.0f) is not one the mod saw written: no car gets "
+                    "anything back from it", file.empty() ? "file not seen" : file.c_str(), clock, me.x, me.y, me.z);
+            }
+        }
+        // The cars as they are now, for a save written meanwhile (on_saves_changed).
+        {
+            const Vector3 me = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+            Snap now_snap = snapshot(g_saved, run, clock, me.x, me.y, me.z);
+            std::lock_guard<std::mutex> guard(g_snap_lock);
+            g_now = std::move(now_snap);
+            g_now_ok = !match_until;
+            if (g_now_ok && !g_skipped.empty()) {
+                for (const std::string& file : g_skipped) {
+                    Snap s = g_now;
+                    s.file = file;
+                    keep_snap(g_snaps, std::move(s));
+                    say("saves: %s, written during the load, kept with the cars as they are now", file.c_str());
+                }
+                g_skipped.clear();
+                save();
+            }
+        }
 
         // Cars the scripts think deleted are kept out of sight until they are asked for again (hold.h).
         {
@@ -491,12 +743,18 @@ void script() {
             for (hold::Car& car : known) {
                 if (car.model || !ENTITY::DOES_ENTITY_EXIST(car.ref)) continue;
                 const uint64_t model = vh::invoke<uint64_t>(GET_ENTITY_MODEL_KEY, car.ref);
+                // Another car of the model with an item of its own is another of the player's cars, not this one's past.
+                const uint64_t mine = item_read(car.ref, model);
+                // A car just made is tagged with its item a moment later: until then it could be taken for a new copy of
+                // the player's other car of the model, which would go (the stored car its garage asks for next).
+                if (!mine && hold::just_made(car.ref)) continue;
                 std::vector<Entity> old;
                 {
                     std::lock_guard<std::mutex> guard(hold::lock);
                     for (auto it = hold::cars.begin(); it != hold::cars.end();) {
                         if (it->ref == car.ref) it->model = model;
-                        if (it->ref != car.ref && it->model == model) {
+                        const uint64_t theirs = it->ref == car.ref ? 0 : hold::tag_locked(it->ref);
+                        if (it->ref != car.ref && it->model == model && (!mine || !theirs || mine == theirs)) {
                             if (it->stored) old.push_back(it->ref);
                             it = hold::cars.erase(it);
                         } else {
@@ -506,7 +764,7 @@ void script() {
                 }
                 car.model = model;  // for the lines below
                 for (const Entity& ref : old) remove_car(ref);
-                say("hold: car %llx:%llx is model %llx", car.ref.a, car.ref.b, model);
+                say("hold: car %llx:%llx is model %llx, item %llx", car.ref.a, car.ref.b, model, mine);
             }
             for (const hold::Car& car : known) {
                 const bool there = ENTITY::DOES_ENTITY_EXIST(car.ref) != 0;
@@ -557,7 +815,14 @@ void script() {
                     }
                     ENTITY::SET_ENTITY_VISIBLE(car.ref, FALSE);
                     ENTITY::SET_ENTITY_COLLISION(car.ref, FALSE, FALSE, FALSE);
-                    say("hold: car of model %llx put away; %s", car.model, tyres_of(car.ref).c_str());
+                    const Vector3 stands = ENTITY::GET_ENTITY_COORDS(car.ref, TRUE);
+                    {
+                        std::lock_guard<std::mutex> guard(hold::lock);
+                        for (hold::Car& c : hold::cars) {
+                            if (c.ref == car.ref) c.at[0] = stands.x, c.at[1] = stands.y, c.at[2] = stands.z;
+                        }
+                    }
+                    say("hold: car of model %llx put away at %.0f,%.0f; %s", car.model, stands.x, stands.y, tyres_of(car.ref).c_str());
                 }
             }
         }
@@ -579,6 +844,12 @@ void script() {
                 const float engine = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(car.ref), body = VEHICLE::GET_VEHICLE_BODY_HEALTH(car.ref);
                 auto& was = health_of.try_emplace(car.ref.b, engine, body).first->second;
                 const Vector3 there = ENTITY::GET_ENTITY_COORDS(car.ref, TRUE);
+                if (!car.stored) {  // where it stands, for a garage asking for the car parked there (hold.h)
+                    std::lock_guard<std::mutex> guard(hold::lock);
+                    for (hold::Car& c : hold::cars) {
+                        if (c.ref == car.ref) c.at[0] = there.x, c.at[1] = there.y, c.at[2] = there.z;
+                    }
+                }
                 float& was_z = height_of.try_emplace(car.ref.b, there.z).first->second;
                 if (car.prepared_at) {  // made whole by hold.h when a car was asked for: `was` is what it was
                     {
@@ -802,6 +1073,20 @@ void script() {
             phone_since = 0;
         }
         apphook::phone = phone_at != 0 && now - phone_at < 3000;
+        if (now >= chapter_at) {
+            Slow read("chapter");
+            const int was = chapter;
+            chapter = past_chapter1();
+            // In chapter 1 read again each minute (it may end); past it, only after a save is loaded; not known, now and then.
+            chapter_at = chapter == 1 ? ~0ull : now + (chapter == 0 ? 60000 : 600000);
+            if (chapter != was) {
+                say(chapter == 0 ? "story: chapter 1 (no garages, no app): the mod is off"
+                    : chapter == 1 ? "story: past chapter 1: the mod is on" : "story: the chapter is not known: the mod is on");
+            }
+            hold::enabled = hold_wanted && chapter != 0;
+        }
+        if (chapter == 0) continue;
+        if (match_until) continue;  // the car waits until its save is known
         const bool inside = PED::IS_PED_IN_ANY_VEHICLE(ped, FALSE, FALSE, FALSE) != 0;
         {
             const Entity in = inside ? PED::GET_VEHICLE_PED_IS_USING(ped, FALSE) : Entity{};
@@ -820,6 +1105,7 @@ void script() {
                 car = last;
             } else {
                 const Vector3 me_now = ENTITY::GET_ENTITY_COORDS(ped, TRUE);
+                bool picked = false;
                 for (int i = 0; i < OwnCars::kMost; ++i) {
                     const Vehicle found{apphook::own.a[i], apphook::own.b[i]};
                     if (!found.valid() || !ENTITY::DOES_ENTITY_EXIST(found)) continue;
@@ -833,7 +1119,29 @@ void script() {
                     if (away > 200.0f || !g_saved.count(model)) continue;
                     say("found a car: model %llx, %.0f m away", model, away);
                     car = found;
+                    picked = true;
                     break;
+                }
+                // A car the game has named as one of the player's (hold.h), out in the world: a delivery the tag calls did
+                // not mark. Given its condition as it arrives, not when it is entered.
+                if (!picked) {
+                    std::vector<hold::Car> mine;
+                    {
+                        std::lock_guard<std::mutex> guard(hold::lock);
+                        mine = hold::cars;
+                    }
+                    for (const hold::Car& one : mine) {
+                        if (one.stored || noticed.count({one.ref.a, one.ref.b}) || !hold::item_of(one.ref) ||
+                            !ENTITY::DOES_ENTITY_EXIST(one.ref)) {
+                            continue;
+                        }
+                        const Vector3 there = ENTITY::GET_ENTITY_COORDS(one.ref, TRUE);
+                        const float away = std::hypot(there.x - me_now.x, there.y - me_now.y);
+                        if (away > 200.0f || (!g_saved.count(one.model) && !apphook::fuel_due)) continue;
+                        say("found a car by its item: model %llx, %.0f m away", one.model, away);
+                        car = one.ref;
+                        break;
+                    }
                 }
             }
         }
@@ -869,11 +1177,20 @@ void script() {
         Condition seen = look_at(car, level);
 
         const uint64_t key = vh::invoke<uint64_t>(GET_ENTITY_MODEL_KEY, car);
+        // Its inventory item, which tells it from another car of its model. A car the game has just made is tagged with it
+        // a moment later: until then it is not looked at, or it could be given another car's condition.
+        const uint64_t item = item_read(car, key);
+        // Nor is one of a model whose cars the mod tells apart by item, until its own is known: after a load the game makes
+        // the player's cars and names them a moment later, and until then one could take the other's condition.
+        if (!item && hold::just_made(car)) continue;
+        if (!item) {
+            const auto had = g_saved.find(key);
+            if (had != g_saved.end() && std::any_of(had->second.begin(), had->second.end(), [](const Entry& e) { return e.item != 0; })) continue;
+        }
         // What was kept under the lower half of the key is moved to the whole one.
         if (const auto old = g_saved.find(key & 0xFFFFFFFF); key >> 32 && old != g_saved.end()) {
             g_saved[key] = std::move(old->second);
             g_saved.erase(old);
-            dirty = true;
         }
 
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
@@ -892,7 +1209,8 @@ void script() {
         if (!same) dent_seen = dent_to_give = nullptr;
         last = car;
         last_at = at;
-        if (hold::enabled && inside && hold::has(car.a, car.b)) hold::follow(car);
+        // A car with an inventory item is one of the player's own.
+        if (hold::enabled && inside && (hold::has(car.a, car.b) || item)) hold::follow(car);
 
         if (back && apphook::fuel_due) {
             const uint64_t paid[2] = {apphook::refuel_ref[0], apphook::refuel_ref[1]};
@@ -911,24 +1229,28 @@ void script() {
                 had = recall(found->second, run, clock, car.a, car.b, [&](const Entry& e) {
                     const Vehicle other{e.ref_a, e.ref_b};
                     return e.run == run.id && other != car && ENTITY::DOES_ENTITY_EXIST(other);
-                });
+                }, item, hold::twins(key));
                 say("car %llx at game time %lld: %s", key, clock,
                     had ? "is back" : "nothing to give back (a twin, or a save from before it was seen)");
             }
             // Kept per car. Another car of the same model gets it only when the game calls it the player's own (a
             // delivery of that car): a rental or a stranger's car starts as it is.
-            if (had && Vehicle{had->ref_a, had->ref_b} != car && !hold::has(car.a, car.b)) {
+            if (had && Vehicle{had->ref_a, had->ref_b} != car && !hold::has(car.a, car.b) && !item) {
                 say("another car of this model, not the player's own: nothing given back");
                 had = nullptr;
             }
-            if (had) {
+            if (had || item) {
                 if (hold::enabled) hold::follow(car);
+            }
+            if (had) {
                 held = had->c;
                 held.tyres = 0;  // see look_at: old records of the file may still hold some
                 // Held for a few seconds: a delivery may repair the car after it has appeared.
                 holding_until = now + 5000;
                 arrived = seen;
                 wanted = restore(seen, held, Keep{g_keep.damage && restore_damage, g_keep.fuel});
+                // A wreck's repair: the game gives a fifth of a tank, the card says a tenth. With the Refuel card off (price 0) the game's fifth stays.
+                if (had->c.destroyed && apphook::refuel_price > 0 && capacity > 0) wanted.fuel = capacity * 0.1f;
                 damage[0] = damage[1] = damage[2] = {};
                 try_at = 0;
                 // A destroyed car comes back repaired by the game, and with it no dents.
@@ -1015,10 +1337,8 @@ void script() {
         }
         Entry now_entry{clock, seen, car.a, car.b};
         now_entry.dent = dent_seen;
-        if (remember(g_saved[key], now_entry, run)) {
-            trim_dents(g_saved[key], run.id);
-            dirty = true;
-        }
+        now_entry.item = item;
+        if (remember(g_saved[key], now_entry, run)) trim_dents(g_saved[key], run.id);
     }
 }
 
@@ -1035,6 +1355,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         scriptUnregister(module);
         price::unlay();  // before the hook it asks goes
         apphook::remove();
+        if (g_saves_wait) UnregisterWaitEx(g_saves_wait, INVALID_HANDLE_VALUE);  // a call under way finishes first
+        if (g_saves_changed != INVALID_HANDLE_VALUE) FindCloseChangeNotification(g_saves_changed);
     }
     return TRUE;
 }

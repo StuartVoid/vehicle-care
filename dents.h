@@ -30,7 +30,7 @@ constexpr uint32_t kMostPoints = 0x1000;
 
 // probe::copy asks the system about the address every time, and in the game's process that takes about a millisecond: a
 // read of the dent made 36 of them and held the frame for 30 to 70 ms. Here a region found readable is remembered for 20 s.
-// ponytail: a region unmapped within those 20 s would fault; the game's pools stay mapped.
+// Note: a region unmapped within those 20 s would fault; the game's pools stay mapped.
 struct Verified {
     uint64_t from, to;
     ULONGLONG at;
